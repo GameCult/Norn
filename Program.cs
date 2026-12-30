@@ -678,7 +678,7 @@ sealed class VaultGraphModel
             }
 
             var suffixMatches = byRelativeStem
-                .Where(pair => pair.Key.EndsWith(normalized, StringComparison.OrdinalIgnoreCase))
+                .Where(pair => pair.Key.EndsWith("/" + normalized, StringComparison.OrdinalIgnoreCase))
                 .Select(pair => pair.Value)
                 .DistinctBy(note => note.Id, StringComparer.OrdinalIgnoreCase)
                 .ToArray();

@@ -12,38 +12,42 @@ export function validateNornGraphsState(state: NornGraphsState): EpiphanyValidat
   const linkPairs = new Set<string>();
 
   for (const link of state.links ?? []) {
-    if (!link.dataflow_node_id?.trim()) {
+    const hasDataflowId = Boolean(link.dataflow_node_id?.trim());
+    const hasArchitectureId = Boolean(link.architecture_node_id?.trim());
+    if (!hasDataflowId) {
       issues.push({
         scope: "links",
         message: "Link is missing a nonempty dataflow_node_id.",
       });
     }
-    if (!link.architecture_node_id?.trim()) {
+    if (!hasArchitectureId) {
       issues.push({
         scope: "links",
         message: "Link is missing a nonempty architecture_node_id.",
       });
     }
-    if (link.dataflow_node_id?.trim() && !dataflowIds.has(link.dataflow_node_id)) {
+    if (hasDataflowId && !dataflowIds.has(link.dataflow_node_id)) {
       issues.push({
         scope: "links",
         message: `Link references missing dataflow node '${link.dataflow_node_id}'.`,
       });
     }
-    if (link.architecture_node_id?.trim() && !architectureIds.has(link.architecture_node_id)) {
+    if (hasArchitectureId && !architectureIds.has(link.architecture_node_id)) {
       issues.push({
         scope: "links",
         message: `Link references missing architecture node '${link.architecture_node_id}'.`,
       });
     }
-    const pairKey = `${link.dataflow_node_id}::${link.architecture_node_id}`;
-    if (linkPairs.has(pairKey)) {
-      issues.push({
-        scope: "links",
-        message: `Duplicate cross-link '${pairKey}'.`,
-      });
+    if (hasDataflowId && hasArchitectureId) {
+      const pairKey = JSON.stringify([link.dataflow_node_id, link.architecture_node_id]);
+      if (linkPairs.has(pairKey)) {
+        issues.push({
+          scope: "links",
+          message: `Duplicate cross-link '${link.dataflow_node_id}::${link.architecture_node_id}'.`,
+        });
+      }
+      linkPairs.add(pairKey);
     }
-    linkPairs.add(pairKey);
   }
 
   return issues;
@@ -58,7 +62,8 @@ function validateGraph(
   const edgeIds = new Set<string>();
 
   for (const node of graph.nodes ?? []) {
-    if (!node.id?.trim()) {
+    const hasId = Boolean(node.id?.trim());
+    if (!hasId) {
       issues.push({
         scope: graphKey,
         message: "Node is missing a nonempty id.",
@@ -76,13 +81,15 @@ function validateGraph(
         message: `Node '${node.id || "<unknown>"}' is missing a nonempty purpose.`,
       });
     }
-    if (nodeIds.has(node.id)) {
-      issues.push({
-        scope: graphKey,
-        message: `Duplicate node id '${node.id}'.`,
-      });
+    if (hasId) {
+      if (nodeIds.has(node.id)) {
+        issues.push({
+          scope: graphKey,
+          message: `Duplicate node id '${node.id}'.`,
+        });
+      }
+      nodeIds.add(node.id);
     }
-    nodeIds.add(node.id);
   }
 
   for (const edge of graph.edges ?? []) {

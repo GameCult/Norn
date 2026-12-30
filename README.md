@@ -41,7 +41,16 @@ The public viewer API is intentionally coarse:
 - `motion`: viewer-owned force tuning for Rust-solver combined-force layouts
 - `performance`: `quality`, `balanced`, `fast`, or explicit `simulationBudgetMs` realtime knobs
 - `selection`, `focusSelection`, `expandedNode`, and callbacks for app integration
-- typed state and event payloads
+- typed state (`NornGraphsState`: `architecture`, `dataflow`, `links`) and event payloads
+
+The package includes:
+
+- Rust hybrid solver layout through bundled WASM
+- zoom and pan
+- zoom-gated label and detail pop-in
+- node, edge, and code-ref inspection
+- typed cross-link browsing between architecture and dataflow
+- combined-force motion tuning for clients that want the lively overview
 
 Norn owns graph layout, viewport motion, selection, focus, inspection, and the
 interaction boundary of expanded node articles. Consumers own graph meaning and
@@ -216,33 +225,6 @@ That keeps structurally separated note graphs from vanishing just because they n
 
 - `msagl`: the stock MSAGL SVG, useful as the plain baseline
 - `rich`: a custom SVG renderer that consumes MSAGL graph geometry and semantic metadata, then draws something with more visual hierarchy and less beige despair
-
-## Support Tool: Norn Viewer Demo
-
-The web-side viewer package lives under `web/norn-viewer/`.
-
-It consumes the typed Epiphany graph state shape directly:
-
-- `graphs.architecture`
-- `graphs.dataflow`
-- `graphs.links`
-
-and packages:
-
-- Rust hybrid solver layout through bundled WASM
-- zoom and pan
-- zoom-gated label and detail pop-in
-- node, edge, and code-ref inspection
-- typed cross-link browsing between architecture and dataflow
-- combined-force motion tuning for clients that want the lively overview
-
-Run it locally with:
-
-```powershell
-cd web/norn-viewer
-npm install
-npm run dev
-```
 
 ## Notes
 

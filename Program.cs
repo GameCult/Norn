@@ -638,7 +638,7 @@ sealed class VaultGraphModel
                 continue;
             }
 
-            var relativeStem = NormalizePathStem(relativePath);
+            var relativeStem = NormalizePathStem(relativePath, out _);
             if (byRelativeStem.TryGetValue(relativeStem, out var resolved))
             {
                 if (yielded.Add(resolved.Id))
@@ -664,9 +664,20 @@ sealed class VaultGraphModel
         warning = null;
         resolved = null;
 
-        var normalized = NormalizePathStem(rawTarget);
+        var normalized = NormalizePathStem(rawTarget, out var isRootAnchored);
         if (string.IsNullOrWhiteSpace(normalized))
         {
+            return false;
+        }
+
+        if (isRootAnchored)
+        {
+            if (byRelativeStem.TryGetValue(normalized, out resolved))
+            {
+                return true;
+            }
+
+            warning = $"Unresolved wikilink in {source.RelativePath}: [[{rawTarget}]]";
             return false;
         }
 
@@ -717,7 +728,7 @@ sealed class VaultGraphModel
         IReadOnlyDictionary<string, NoteRecord> byRelativeStem,
         IReadOnlyDictionary<string, NoteRecord[]> byBaseName)
     {
-        var normalized = NormalizePathStem(entryNote);
+        var normalized = NormalizePathStem(entryNote, out var isRootAnchored);
         if (string.IsNullOrWhiteSpace(normalized))
         {
             return null;
@@ -726,6 +737,11 @@ sealed class VaultGraphModel
         if (byRelativeStem.TryGetValue(normalized, out var direct))
         {
             return direct.Id;
+        }
+
+        if (isRootAnchored)
+        {
+            return null;
         }
 
         return byBaseName.TryGetValue(normalized, out var candidates) && candidates.Length == 1
@@ -859,19 +875,22 @@ sealed class VaultGraphModel
         return depths;
     }
 
-    private static string NormalizePathStem(string raw)
+    private static string NormalizePathStem(string raw, out bool isRootAnchored)
     {
         var normalized = raw
             .Replace('\\', '/')
             .Trim();
+        isRootAnchored = normalized.StartsWith('/');
 
         if (normalized.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
         {
             normalized = normalized[..^3];
         }
 
-        normalized = normalized.TrimStart('/');
-        return normalized;
+        var segments = normalized
+            .Split('/', StringSplitOptions.RemoveEmptyEntries)
+            .Where(segment => segment != ".");
+        return string.Join('/', segments);
     }
 
     private static IReadOnlyList<GraphPartitionModel> BuildPartitions(

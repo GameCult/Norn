@@ -628,13 +628,17 @@ sealed class VaultGraphModel
             }
 
             var resolvedPath = Path.GetFullPath(Path.Combine(source.DirectoryPath, rawTarget));
-            if (!resolvedPath.StartsWith(source.VaultRoot, StringComparison.OrdinalIgnoreCase) ||
+            var relativePath = Path.GetRelativePath(source.VaultRoot, resolvedPath);
+            if (Path.IsPathRooted(relativePath) ||
+                relativePath == ".." ||
+                relativePath.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
+                relativePath.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal) ||
                 !resolvedPath.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
-            var relativeStem = NormalizePathStem(Path.GetRelativePath(source.VaultRoot, resolvedPath));
+            var relativeStem = NormalizePathStem(relativePath);
             if (byRelativeStem.TryGetValue(relativeStem, out var resolved))
             {
                 if (yielded.Add(resolved.Id))

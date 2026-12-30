@@ -7,8 +7,8 @@ inspection, and rendering policy; consuming apps provide typed graph state and c
 viewer intent. Nobody needs to learn which engine coughed up which coordinates. That
 was how we got the little public API landfill.
 
-- `graphs.architecture` and `graphs.dataflow` render as first-class views
-- `graphs.links` show cross-graph correspondences instead of vanishing into a sidecar file
+- `architecture` and `dataflow` render as first-class views
+- `links` show cross-graph correspondences instead of vanishing into a sidecar file
 - zoom reveals more node detail instead of trying to print the whole phone book at once
 - selection opens purpose, mechanism, metaphor, status, and code references in a detail pane
 - `layoutMode="combined-force"` gives clients the Rust hybrid solver shape plus live force motion
@@ -16,7 +16,7 @@ was how we got the little public API landfill.
 ## Install
 
 ```powershell
-cd E:\Projects\Norn\web\norn-viewer
+cd web/norn-viewer
 npm install
 ```
 
@@ -47,7 +47,7 @@ The viewer uses `norn-rs` as its layout authority. The bundled WASM is
 checked into `src/lib/solver-wasm-bytes.ts` so the package builds without a separate
 asset pipeline.
 
-Regenerate it after changing `E:\Projects\norn-rs`:
+Regenerate it after changing `<path-to-norn-rs>`:
 
 ```powershell
 npm run build:solver:wasm

@@ -14,7 +14,7 @@ show booth.
 ## React Viewer
 
 ```powershell
-cd E:\Projects\Norn\web\norn-viewer
+cd web/norn-viewer
 npm install
 npm run dev
 ```
@@ -79,7 +79,7 @@ Run from source:
 
 ```powershell
 dotnet run --project . -- `
-  --vault-root "E:\Projects\Aetheria-Economy\Aetheria\Source Tree Map" `
+  --vault-root "<path-to-vault>" `
   --entry-note "Source Tree Map" `
   --renderer rich `
   --output-dir ".\out\source-tree-map"
@@ -89,7 +89,7 @@ After packing as a .NET tool:
 
 ```powershell
 norn `
-  --vault-root "E:\Projects\Aetheria-Economy\Aetheria\Source Tree Map" `
+  --vault-root "<path-to-vault>" `
   --entry-note "Source Tree Map" `
   --renderer rich `
   --output-dir ".\out\source-tree-map"
@@ -113,7 +113,7 @@ Use this in an MCP client config when you want to launch the server straight fro
       "args": [
         "run",
         "--project",
-        "E:\\Projects\\Norn\\Norn.csproj",
+        "<path-to-Norn>/Norn.csproj",
         "--",
         "--mcp"
       ]
@@ -239,7 +239,7 @@ and packages:
 Run it locally with:
 
 ```powershell
-cd E:\Projects\Norn\web\norn-viewer
+cd web/norn-viewer
 npm install
 npm run dev
 ```

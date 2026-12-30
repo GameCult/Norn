@@ -700,7 +700,10 @@ sealed class VaultGraphModel
                 return true;
             }
 
-            warning = $"Unresolved wikilink in {source.RelativePath}: [[{rawTarget}]]";
+            warning = suffixMatches.Length > 1
+                ? $"Ambiguous wikilink in {source.RelativePath}: [[{rawTarget}]] -> " +
+                  string.Join(", ", suffixMatches.Select(match => match.RelativePath))
+                : $"Unresolved wikilink in {source.RelativePath}: [[{rawTarget}]]";
             return false;
         }
 

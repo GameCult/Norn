@@ -6,16 +6,20 @@ using Microsoft.Msagl.Drawing;
 
 static class RichSvgRenderer
 {
-    public static string Render(LayoutReport report, Graph graph)
+    public static string Render(
+        LayoutReport report,
+        Graph graph,
+        IReadOnlyDictionary<string, string>? noteIdByMsaglId = null)
     {
+        var comparer = report.PathComparer;
         var theme = Theme.For(report.GraphKey);
-        var degreeByNodeId = CalculateDegrees(graph);
-        var rawNodes = BuildRawNodes(report, graph, degreeByNodeId);
+        var degreeByNodeId = CalculateDegrees(graph, noteIdByMsaglId, comparer);
+        var rawNodes = BuildRawNodes(report, graph, degreeByNodeId, noteIdByMsaglId, comparer);
         var projection = Projection.Create(report, rawNodes);
         var projectedNodes = rawNodes
             .Select(node => ProjectedNode.Create(node, projection, theme))
             .ToArray();
-        var projectedLookup = projectedNodes.ToDictionary(node => node.Id, StringComparer.OrdinalIgnoreCase);
+        var projectedLookup = projectedNodes.ToDictionary(node => node.Id, comparer);
         var canvas = CanvasLayout.Create(projectedNodes);
 
         var document = new StringBuilder();
@@ -30,7 +34,7 @@ static class RichSvgRenderer
         document.AppendLine($"""  <rect x="0" y="0" width="{Fmt(canvas.Width)}" height="{Fmt(canvas.Height)}" fill="url(#bg-vignette)" opacity="0.18" />""");
         AppendGuides(document, report, rawNodes, projection, canvas, theme);
         AppendHeader(document, report, canvas, theme);
-        AppendEdges(document, graph, projectedLookup, projection, canvas, theme);
+        AppendEdges(document, graph, projectedLookup, noteIdByMsaglId, projection, canvas, theme);
         AppendNodes(document, projectedNodes, canvas, theme);
         AppendOverlay(document, report, canvas, theme);
         document.AppendLine("</svg>");
@@ -40,13 +44,16 @@ static class RichSvgRenderer
     private static IReadOnlyList<RawNode> BuildRawNodes(
         LayoutReport report,
         Graph graph,
-        IReadOnlyDictionary<string, int> degreeByNodeId)
+        IReadOnlyDictionary<string, int> degreeByNodeId,
+        IReadOnlyDictionary<string, string>? noteIdByMsaglId,
+        StringComparer comparer)
     {
-        var reportNodes = report.Nodes.ToDictionary(node => node.Id, StringComparer.OrdinalIgnoreCase);
+        var reportNodes = report.Nodes.ToDictionary(node => node.Id, comparer);
         return graph.Nodes
             .Select(node =>
             {
-                var record = reportNodes[node.Id];
+                var noteId = ResolveNoteId(node.Id, noteIdByMsaglId);
+                var record = reportNodes[noteId];
                 var center = node.BoundingBox.Center;
                 var category = SemanticCategoryClassifier.Classify(report.GraphKey, record.Title, record.Role, record.IsEntry);
                 return new RawNode(
@@ -63,6 +70,7 @@ static class RichSvgRenderer
             })
             .OrderBy(node => node.Depth < 0 ? int.MaxValue : node.Depth)
             .ThenBy(node => node.Id, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(node => node.Id, StringComparer.Ordinal)
             .ToArray();
     }
 
@@ -234,6 +242,7 @@ static class RichSvgRenderer
         StringBuilder document,
         Graph graph,
         IReadOnlyDictionary<string, ProjectedNode> projectedLookup,
+        IReadOnlyDictionary<string, string>? noteIdByMsaglId,
         Projection projection,
         CanvasLayout canvas,
         Theme theme)
@@ -241,8 +250,10 @@ static class RichSvgRenderer
         document.AppendLine("""  <g id="edges" fill="none">""");
         foreach (var edge in graph.Edges)
         {
-            if (!projectedLookup.TryGetValue(edge.SourceNode.Id, out var source) ||
-                !projectedLookup.TryGetValue(edge.TargetNode.Id, out var target))
+            var sourceId = ResolveNoteId(edge.SourceNode.Id, noteIdByMsaglId);
+            var targetId = ResolveNoteId(edge.TargetNode.Id, noteIdByMsaglId);
+            if (!projectedLookup.TryGetValue(sourceId, out var source) ||
+                !projectedLookup.TryGetValue(targetId, out var target))
             {
                 continue;
             }
@@ -270,17 +281,23 @@ static class RichSvgRenderer
         CanvasLayout canvas,
         Theme theme)
     {
+        var usedDomIds = new HashSet<string>(StringComparer.Ordinal);
         document.AppendLine("""  <g id="nodes">""");
-        foreach (var node in projectedNodes.OrderBy(node => node.IsEntry ? 1 : 0).ThenBy(node => node.Role == GraphPartitionNodeRole.Anchor.ToApiValue() ? 0 : 1))
+        foreach (var node in projectedNodes
+            .OrderBy(node => node.IsEntry ? 1 : 0)
+            .ThenBy(node => node.Role == GraphPartitionNodeRole.Anchor.ToApiValue() ? 0 : 1)
+            .ThenBy(node => node.Id, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(node => node.Id, StringComparer.Ordinal))
         {
             var center = canvas.Transform(node.LocalCenter);
             var labelX = center.X - node.LabelWidth / 2.0;
             var labelY = center.Y + node.Radius + 9;
             var badgeCx = center.X + node.Radius * 0.78;
             var badgeCy = center.Y - node.Radius * 0.78;
+            var domId = AllocateUniqueDomId(ToDomId("node", node.Id), usedDomIds);
 
             document.AppendLine(
-                $"""    <g id="{ToDomId("node", node.Id)}" data-node-id="{Escape(node.Id)}" data-depth="{node.Depth}" data-degree="{node.Degree}" data-category="{Escape(node.Category.ToString().ToLowerInvariant())}" filter="{(node.IsEntry ? "url(#entry-glow)" : "url(#node-soft-glow)")}" >""");
+                $"""    <g id="{domId}" data-node-id="{Escape(node.Id)}" data-depth="{node.Depth}" data-degree="{node.Degree}" data-category="{Escape(node.Category.ToString().ToLowerInvariant())}" filter="{(node.IsEntry ? "url(#entry-glow)" : "url(#node-soft-glow)")}" >""");
 
             if (node.IsEntry)
             {
@@ -357,21 +374,50 @@ static class RichSvgRenderer
             .ToArray();
     }
 
-    private static IReadOnlyDictionary<string, int> CalculateDegrees(Graph graph)
+    private static IReadOnlyDictionary<string, int> CalculateDegrees(
+        Graph graph,
+        IReadOnlyDictionary<string, string>? noteIdByMsaglId,
+        StringComparer comparer)
     {
-        var degrees = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var degrees = new Dictionary<string, int>(comparer);
         foreach (var node in graph.Nodes)
         {
-            degrees[node.Id] = 0;
+            degrees[ResolveNoteId(node.Id, noteIdByMsaglId)] = 0;
         }
 
         foreach (var edge in graph.Edges)
         {
-            degrees[edge.SourceNode.Id] = degrees.GetValueOrDefault(edge.SourceNode.Id) + 1;
-            degrees[edge.TargetNode.Id] = degrees.GetValueOrDefault(edge.TargetNode.Id) + 1;
+            var sourceId = ResolveNoteId(edge.SourceNode.Id, noteIdByMsaglId);
+            var targetId = ResolveNoteId(edge.TargetNode.Id, noteIdByMsaglId);
+            degrees[sourceId] = degrees.GetValueOrDefault(sourceId) + 1;
+            degrees[targetId] = degrees.GetValueOrDefault(targetId) + 1;
         }
 
         return degrees;
+    }
+
+    private static string ResolveNoteId(string msaglNodeId, IReadOnlyDictionary<string, string>? noteIdByMsaglId) =>
+        noteIdByMsaglId is not null && noteIdByMsaglId.TryGetValue(msaglNodeId, out var noteId)
+            ? noteId
+            : msaglNodeId;
+
+    private static string AllocateUniqueDomId(string baseDomId, HashSet<string> usedDomIds)
+    {
+        if (usedDomIds.Add(baseDomId))
+        {
+            return baseDomId;
+        }
+
+        var suffix = 2;
+        string candidate;
+        do
+        {
+            candidate = $"{baseDomId}-{suffix}";
+            suffix++;
+        }
+        while (!usedDomIds.Add(candidate));
+
+        return candidate;
     }
 
     private static string CreateToken(string title, string role, bool isEntry)

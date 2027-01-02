@@ -232,7 +232,9 @@ static class ProgramEntry
             Console.WriteLine($"Seeds: {string.Join(", ", result.SeedNoteIds)}");
             Console.WriteLine($"Graphs: {result.Graphs.Count}, Notes: {result.TotalNoteCount}, Edges: {result.TotalEdgeCount}, Warnings: {result.Warnings.Count}");
 
-            foreach (var graph in result.Graphs.OrderBy(graph => graph.Key, StringComparer.OrdinalIgnoreCase))
+            foreach (var graph in result.Graphs
+                .OrderBy(graph => graph.Key, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(graph => graph.Key, StringComparer.Ordinal))
             {
                 Console.WriteLine($"[{graph.Key}] {graph.NodeCount} nodes, {graph.EdgeCount} edges");
                 Console.WriteLine($"  SVG: {graph.SvgPath}");
@@ -379,9 +381,10 @@ sealed record GraphGenerationRequest(
     bool IncludeUnreachable)
 {
     public string GraphTitle =>
-        string.IsNullOrWhiteSpace(EntryNote)
-            ? $"Obsidian Graph - {Path.GetFileName(VaultRoot)}"
-            : $"Obsidian Graph - {EntryNote}";
+        TextSafety.StripIllegalXmlChars(
+            string.IsNullOrWhiteSpace(EntryNote)
+                ? $"Obsidian Graph - {Path.GetFileName(VaultRoot)}"
+                : $"Obsidian Graph - {EntryNote}");
 
     public static GraphGenerationRequest Normalize(
         string? vaultRoot,
@@ -452,6 +455,8 @@ sealed record GraphGenerationRequest(
 
 static class GraphGenerator
 {
+    private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
     public static async Task<GraphGenerationResult> GenerateAsync(
         GraphGenerationRequest request,
         CancellationToken cancellationToken)
@@ -460,21 +465,46 @@ static class GraphGenerator
 
         var outputDirectory = Directory.CreateDirectory(request.OutputDirectory);
         var canonicalOutputDir = PathBoundary.ResolveRealPath(outputDirectory.FullName);
-        var manifestPath = Path.Combine(outputDirectory.FullName, "manifest.json");
-        var crossLinksPath = Path.Combine(outputDirectory.FullName, "cross-links.json");
-        var warningsPath = Path.Combine(outputDirectory.FullName, "warnings.txt");
+        if (PathBoundary.IsUncOrDevicePath(canonicalOutputDir))
+        {
+            throw new UnauthorizedAccessException($"Output directory resolves to disallowed UNC or device path: '{canonicalOutputDir}'.");
+        }
 
-        var partitionResults = new List<GraphPartitionResult>();
+        var manifestPath = Path.Combine(canonicalOutputDir, "manifest.json");
+        var crossLinksPath = Path.Combine(canonicalOutputDir, "cross-links.json");
+        var warningsPath = Path.Combine(canonicalOutputDir, "warnings.txt");
+
+        var plannedFiles = new List<string> { manifestPath, crossLinksPath, warningsPath };
+        var partitionPlans = new List<(GraphPartitionModel Partition, string SvgPath, string MsaglSvgPath, string RichSvgPath, string JsonPath)>();
+
         foreach (var partition in model.Partitions)
         {
-            var drawingGraph = GraphLayoutBuilder.Build(partition, model, request);
             var slug = partition.Key;
-            var svgPath = Path.Combine(outputDirectory.FullName, $"{slug}.svg");
-            var msaglSvgPath = Path.Combine(outputDirectory.FullName, $"{slug}.msagl.svg");
-            var richSvgPath = Path.Combine(outputDirectory.FullName, $"{slug}.rich.svg");
-            var jsonPath = Path.Combine(outputDirectory.FullName, $"{slug}.json");
+            var svgPath = Path.Combine(canonicalOutputDir, $"{slug}.svg");
+            var msaglSvgPath = Path.Combine(canonicalOutputDir, $"{slug}.msagl.svg");
+            var richSvgPath = Path.Combine(canonicalOutputDir, $"{slug}.rich.svg");
+            var jsonPath = Path.Combine(canonicalOutputDir, $"{slug}.json");
 
-            EnsureOutputFileSafe(canonicalOutputDir, msaglSvgPath);
+            plannedFiles.Add(msaglSvgPath);
+            plannedFiles.Add(jsonPath);
+            plannedFiles.Add(richSvgPath);
+            plannedFiles.Add(svgPath);
+            partitionPlans.Add((partition, svgPath, msaglSvgPath, richSvgPath, jsonPath));
+        }
+
+        // Preflight ALL planned output paths before writing any file to avoid partial writes.
+        foreach (var plannedFile in plannedFiles)
+        {
+            EnsureOutputFileSafe(canonicalOutputDir, plannedFile);
+        }
+
+        var partitionResults = new List<GraphPartitionResult>();
+        foreach (var (partition, svgPath, msaglSvgPath, richSvgPath, jsonPath) in partitionPlans)
+        {
+            var builtGraph = GraphLayoutBuilder.Build(partition, model, request);
+            var drawingGraph = builtGraph.Graph;
+
+            string msaglSvg;
             using (var svgStream = new MemoryStream())
             {
                 var writer = new SvgGraphWriter(svgStream, drawingGraph)
@@ -482,35 +512,23 @@ static class GraphGenerator
                     Precision = 2,
                 };
                 writer.Write();
-                var msaglSvg = Encoding.UTF8.GetString(svgStream.ToArray()).TrimStart('\uFEFF');
-                await File.WriteAllTextAsync(
-                    msaglSvgPath,
-                    TextSafety.StripIllegalXmlChars(msaglSvg),
-                    new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
-                    cancellationToken);
+                var rawMsaglSvg = Encoding.UTF8.GetString(svgStream.ToArray()).TrimStart('\uFEFF');
+                msaglSvg = TextSafety.SanitizeXmlOutput(rawMsaglSvg);
             }
 
-            var report = LayoutReport.From(partition, model, drawingGraph, request);
-            EnsureOutputFileSafe(canonicalOutputDir, jsonPath);
-            await File.WriteAllTextAsync(
-                jsonPath,
-                JsonSerializer.Serialize(report, JsonOptions),
-                cancellationToken);
-
-            EnsureOutputFileSafe(canonicalOutputDir, richSvgPath);
-            await File.WriteAllTextAsync(
-                richSvgPath,
-                RichSvgRenderer.Render(report, drawingGraph),
-                cancellationToken);
-
-            var preferredSvgPath = request.RendererMode switch
+            var report = LayoutReport.From(partition, model, builtGraph, request);
+            var reportJson = JsonSerializer.Serialize(report, JsonOptions);
+            var richSvg = TextSafety.SanitizeXmlOutput(RichSvgRenderer.Render(report, drawingGraph, builtGraph.NoteIdByMsaglId));
+            var preferredSvg = request.RendererMode switch
             {
-                RendererMode.Rich => richSvgPath,
-                _ => msaglSvgPath,
+                RendererMode.Rich => richSvg,
+                _ => msaglSvg,
             };
 
-            EnsureOutputFileSafe(canonicalOutputDir, svgPath);
-            File.Copy(preferredSvgPath, svgPath, overwrite: true);
+            await WriteTextFileAtomicallyAsync(canonicalOutputDir, msaglSvgPath, msaglSvg, Utf8NoBom, cancellationToken);
+            await WriteTextFileAtomicallyAsync(canonicalOutputDir, jsonPath, reportJson, Utf8NoBom, cancellationToken);
+            await WriteTextFileAtomicallyAsync(canonicalOutputDir, richSvgPath, richSvg, Utf8NoBom, cancellationToken);
+            await WriteTextFileAtomicallyAsync(canonicalOutputDir, svgPath, preferredSvg, Utf8NoBom, cancellationToken);
 
             partitionResults.Add(new GraphPartitionResult
             {
@@ -526,14 +544,13 @@ static class GraphGenerator
             });
         }
 
-        EnsureOutputFileSafe(canonicalOutputDir, crossLinksPath);
-        await File.WriteAllTextAsync(
-            crossLinksPath,
-            JsonSerializer.Serialize(CrossFamilyLinkReport.From(model), JsonOptions),
-            cancellationToken);
+        var crossLinksJson = JsonSerializer.Serialize(CrossFamilyLinkReport.From(model), JsonOptions);
+        await WriteTextFileAtomicallyAsync(canonicalOutputDir, crossLinksPath, crossLinksJson, Utf8NoBom, cancellationToken);
 
-        EnsureOutputFileSafe(canonicalOutputDir, warningsPath);
-        await File.WriteAllLinesAsync(warningsPath, model.Warnings, cancellationToken);
+        var warningsText = model.Warnings.Count == 0
+            ? string.Empty
+            : string.Join(Environment.NewLine, model.Warnings) + Environment.NewLine;
+        await WriteTextFileAtomicallyAsync(canonicalOutputDir, warningsPath, warningsText, Utf8NoBom, cancellationToken);
 
         var result = new GraphGenerationResult
         {
@@ -541,7 +558,7 @@ static class GraphGenerator
             VaultRoot = request.VaultRoot,
             EntryNoteId = model.EntryNoteId,
             SeedNoteIds = model.SeedNoteIds,
-            OutputDirectory = outputDirectory.FullName,
+            OutputDirectory = canonicalOutputDir,
             ManifestPath = manifestPath,
             CrossLinksPath = crossLinksPath,
             WarningsPath = warningsPath,
@@ -553,43 +570,116 @@ static class GraphGenerator
             Warnings = model.Warnings,
         };
 
-        EnsureOutputFileSafe(canonicalOutputDir, manifestPath);
-        await File.WriteAllTextAsync(
-            manifestPath,
-            JsonSerializer.Serialize(result, JsonOptions),
-            cancellationToken);
+        var manifestJson = JsonSerializer.Serialize(result, JsonOptions);
+        await WriteTextFileAtomicallyAsync(canonicalOutputDir, manifestPath, manifestJson, Utf8NoBom, cancellationToken);
 
         return result;
     }
 
+    internal static async Task WriteTextFileAtomicallyAsync(
+        string canonicalOutputDir,
+        string targetPath,
+        string content,
+        Encoding encoding,
+        CancellationToken cancellationToken)
+    {
+        EnsureOutputFileSafe(canonicalOutputDir, targetPath);
+
+        var tempPath = Path.Combine(
+            canonicalOutputDir,
+            $".norn-tmp-{Guid.NewGuid():N}.tmp");
+
+        try
+        {
+            await using (var stream = new FileStream(
+                tempPath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 4096,
+                useAsync: true))
+            await using (var writer = new StreamWriter(stream, encoding))
+            {
+                await writer.WriteAsync(content.AsMemory(), cancellationToken);
+                await writer.FlushAsync(cancellationToken);
+            }
+
+            // Re-verify parent and target are not symlinks/reparse points immediately before move.
+            EnsureOutputFileSafe(canonicalOutputDir, targetPath);
+            File.Move(tempPath, targetPath, overwrite: true);
+        }
+        catch
+        {
+            TryDeleteTempFile(tempPath);
+            throw;
+        }
+    }
+
     internal static void EnsureOutputFileSafe(string canonicalOutputDir, string filePath)
     {
+        var normalizedOutputDir = PathBoundary.TrimTrailingSeparators(Path.GetFullPath(canonicalOutputDir));
         var fullFilePath = Path.GetFullPath(filePath);
-        var info = new FileInfo(fullFilePath);
-        if ((int)info.Attributes == -1)
+        if (PathBoundary.IsUncOrDevicePath(fullFilePath))
         {
-            var resolvedMissing = PathBoundary.ResolveRealPath(fullFilePath);
-            if (!PathBoundary.IsWithinDirectory(resolvedMissing, canonicalOutputDir))
-            {
-                throw new UnauthorizedAccessException($"Output file '{filePath}' resolves outside output directory '{canonicalOutputDir}'.");
-            }
-
-            return;
+            throw new UnauthorizedAccessException($"Output file '{filePath}' uses a disallowed UNC or device path.");
         }
 
-        if (info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+        var parentDir = Path.GetDirectoryName(fullFilePath);
+        if (string.IsNullOrEmpty(parentDir))
         {
-            var target = info.ResolveLinkTarget(returnFinalTarget: true);
-            if (target is null)
-            {
-                throw new UnauthorizedAccessException($"Output file '{filePath}' is a dangling symlink or reparse point.");
-            }
+            throw new UnauthorizedAccessException($"Output file '{filePath}' has no valid parent directory.");
+        }
 
-            var resolvedTarget = PathBoundary.ResolveRealPath(Path.GetFullPath(target.FullName));
-            if (!PathBoundary.IsWithinDirectory(resolvedTarget, canonicalOutputDir))
+        var resolvedParent = PathBoundary.TrimTrailingSeparators(PathBoundary.ResolveRealPath(parentDir));
+        if (!PathBoundary.PathComparer.Equals(resolvedParent, normalizedOutputDir))
+        {
+            throw new UnauthorizedAccessException(
+                $"Output file parent '{parentDir}' (resolved: '{resolvedParent}') does not match canonical output directory '{normalizedOutputDir}'.");
+        }
+
+        var fileInfo = new FileInfo(fullFilePath);
+        if (fileInfo.LinkTarget is not null || new DirectoryInfo(fullFilePath).LinkTarget is not null)
+        {
+            throw new UnauthorizedAccessException($"Output file '{filePath}' is a symlink or reparse point.");
+        }
+
+        FileAttributes attrs;
+        try
+        {
+            attrs = File.GetAttributes(fullFilePath);
+        }
+        catch (FileNotFoundException)
+        {
+            return;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            throw new UnauthorizedAccessException($"Output file parent directory does not exist: '{parentDir}'.");
+        }
+
+        if (attrs.HasFlag(FileAttributes.ReparsePoint))
+        {
+            throw new UnauthorizedAccessException($"Output file '{filePath}' is a symlink or reparse point.");
+        }
+
+        if (attrs.HasFlag(FileAttributes.Directory))
+        {
+            throw new UnauthorizedAccessException($"Output file path '{filePath}' is a directory.");
+        }
+    }
+
+    private static void TryDeleteTempFile(string tempPath)
+    {
+        try
+        {
+            if (File.Exists(tempPath))
             {
-                throw new UnauthorizedAccessException($"Output file '{filePath}' is a symlink or reparse point escaping output directory '{canonicalOutputDir}'.");
+                File.Delete(tempPath);
             }
+        }
+        catch
+        {
+            // Best-effort cleanup of temp file.
         }
     }
 
@@ -751,6 +841,7 @@ sealed class VaultGraphModel
     public required IReadOnlyList<GraphPartitionModel> Partitions { get; init; }
     public required IReadOnlyList<EdgeRecord> CrossFamilyEdges { get; init; }
     public required IReadOnlyList<string> Warnings { get; init; }
+    public StringComparer PathComparer { get; init; } = PathBoundary.PathComparer;
 
     private static readonly string[] SkippedDirectoryNames =
     [
@@ -760,33 +851,53 @@ sealed class VaultGraphModel
         "node_modules",
     ];
 
-    public static VaultGraphModel Load(string vaultRoot, string? entryNote, bool includeUnreachable)
+    public static VaultGraphModel Load(
+        string vaultRoot,
+        string? entryNote,
+        bool includeUnreachable,
+        StringComparer? pathComparer = null)
     {
+        var comparer = pathComparer ?? PathBoundary.PathComparer;
         var canonicalVaultRoot = Path.GetFullPath(vaultRoot);
         var warnings = new List<string>();
-        var noteFiles = EnumerateMarkdownFiles(canonicalVaultRoot, warnings);
+        var noteFiles = EnumerateMarkdownFiles(canonicalVaultRoot, warnings, comparer);
 
         if (noteFiles.Count == 0)
         {
             throw new InvalidOperationException($"No markdown notes were found under '{canonicalVaultRoot}'.");
         }
 
-        var notes = new Dictionary<string, NoteRecord>(StringComparer.OrdinalIgnoreCase);
-        var byRelativeStem = new Dictionary<string, NoteRecord>(StringComparer.OrdinalIgnoreCase);
-
+        var loadedNotes = new List<NoteRecord>(noteFiles.Count);
         foreach (var path in noteFiles)
         {
-            NoteRecord note;
             try
             {
-                note = NoteRecord.FromFile(canonicalVaultRoot, path);
+                loadedNotes.Add(NoteRecord.FromFile(canonicalVaultRoot, path));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 warnings.Add($"Skipped unreadable note '{path}': {ex.Message}");
-                continue;
             }
+        }
 
+        return BuildFromNotes(canonicalVaultRoot, loadedNotes, warnings, entryNote, includeUnreachable, comparer);
+    }
+
+    internal static VaultGraphModel BuildFromNotes(
+        string canonicalVaultRoot,
+        IReadOnlyList<NoteRecord> noteRecords,
+        List<string> warnings,
+        string? entryNote,
+        bool includeUnreachable,
+        StringComparer? pathComparer = null)
+    {
+        var comparer = pathComparer ?? PathBoundary.PathComparer;
+        var tupleComparer = StringTupleComparer.For(comparer);
+        var notes = new Dictionary<string, NoteRecord>(comparer);
+        var byRelativeStem = new Dictionary<string, NoteRecord>(comparer);
+
+        foreach (var note in noteRecords)
+        {
             if (!notes.TryAdd(note.Id, note))
             {
                 warnings.Add($"Case-colliding note path skipped: {note.RelativePath} (conflicts with {notes[note.Id].RelativePath})");
@@ -807,18 +918,18 @@ sealed class VaultGraphModel
         var familiesByNoteId = notes.Values.ToDictionary(
             note => note.Id,
             NoteFamilyClassifier.Classify,
-            StringComparer.OrdinalIgnoreCase);
+            comparer);
 
         var byBaseName = notes.Values
-            .GroupBy(note => note.BaseName, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.OrdinalIgnoreCase);
+            .GroupBy(note => note.BaseName, comparer)
+            .ToDictionary(group => group.Key, group => group.ToArray(), comparer);
 
-        var edgeSet = new HashSet<(string source, string target)>(StringTupleComparer.OrdinalIgnoreCase);
+        var edgeSet = new HashSet<(string source, string target)>(tupleComparer);
         foreach (var note in notes.Values)
         {
-            foreach (var targetId in ExtractTargets(note, notes, byRelativeStem, byBaseName, warnings))
+            foreach (var targetId in ExtractTargets(note, byRelativeStem, byBaseName, warnings, comparer))
             {
-                if (!string.Equals(note.Id, targetId, StringComparison.OrdinalIgnoreCase))
+                if (!comparer.Equals(note.Id, targetId))
                 {
                     edgeSet.Add((note.Id, targetId));
                 }
@@ -827,17 +938,18 @@ sealed class VaultGraphModel
 
         var edges = edgeSet
             .OrderBy(edge => edge.source, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(edge => edge.source, StringComparer.Ordinal)
             .ThenBy(edge => edge.target, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(edge => edge.target, StringComparer.Ordinal)
             .Select(edge => new EdgeRecord(edge.source, edge.target))
             .ToArray();
 
-        var outgoing = BuildAdjacency(edges, source => source.SourceId, edge => edge.TargetId);
-        var incoming = BuildAdjacency(edges, source => source.TargetId, edge => edge.SourceId);
+        var outgoing = BuildAdjacency(edges, source => source.SourceId, edge => edge.TargetId, comparer);
 
         string? entryNoteId = null;
         if (!string.IsNullOrWhiteSpace(entryNote))
         {
-            entryNoteId = ResolveEntryNote(entryNote, notes, byRelativeStem, byBaseName);
+            entryNoteId = ResolveEntryNote(entryNote, byRelativeStem, byBaseName);
             if (entryNoteId is null)
             {
                 throw new InvalidOperationException($"Could not resolve entry note '{entryNote}'.");
@@ -846,15 +958,15 @@ sealed class VaultGraphModel
 
         var seedNoteIds = entryNoteId is null
             ? Array.Empty<string>()
-            : ResolveSeedNotes(entryNoteId, notes, familiesByNoteId, byBaseName, warnings);
+            : ResolveSeedNotes(entryNoteId, notes, familiesByNoteId, byBaseName, warnings, comparer);
 
         var included = includeUnreachable || entryNoteId is null
-            ? new HashSet<string>(notes.Keys, StringComparer.OrdinalIgnoreCase)
-            : TraverseFromEntries(seedNoteIds, outgoing);
+            ? new HashSet<string>(notes.Keys, comparer)
+            : TraverseFromEntries(seedNoteIds, outgoing, comparer);
 
         var depths = entryNoteId is null
-            ? notes.Keys.ToDictionary(id => id, _ => 0, StringComparer.OrdinalIgnoreCase)
-            : CalculateDepths(seedNoteIds, outgoing, included);
+            ? notes.Keys.ToDictionary(id => id, _ => 0, comparer)
+            : CalculateDepths(seedNoteIds, outgoing, included, comparer);
 
         var filteredEdges = edges
             .Where(edge => included.Contains(edge.SourceId) && included.Contains(edge.TargetId))
@@ -867,6 +979,7 @@ sealed class VaultGraphModel
             .Where(id => entryNoteId is not null)
             .Where(id => !depths.ContainsKey(id))
             .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(id => id, StringComparer.Ordinal)
             .ToArray();
 
         foreach (var orphan in referencedOnlyIncoming)
@@ -874,7 +987,7 @@ sealed class VaultGraphModel
             warnings.Add($"Unreachable from entry note: {notes[orphan].RelativePath}");
         }
 
-        var partitions = BuildPartitions(notes, familiesByNoteId, filteredEdges, depths, included, entryNoteId);
+        var partitions = BuildPartitions(familiesByNoteId, filteredEdges, depths, included, entryNoteId, comparer);
 
         return new VaultGraphModel
         {
@@ -889,6 +1002,7 @@ sealed class VaultGraphModel
             Partitions = partitions,
             CrossFamilyEdges = crossFamilyEdges,
             Warnings = warnings,
+            PathComparer = comparer,
         };
     }
 
@@ -1100,12 +1214,12 @@ sealed class VaultGraphModel
 
     private static IEnumerable<string> ExtractTargets(
         NoteRecord source,
-        IReadOnlyDictionary<string, NoteRecord> notes,
         IReadOnlyDictionary<string, NoteRecord> byRelativeStem,
         IReadOnlyDictionary<string, NoteRecord[]> byBaseName,
-        List<string> warnings)
+        List<string> warnings,
+        StringComparer comparer)
     {
-        var yielded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var yielded = new HashSet<string>(comparer);
         var scannableContent = MarkdownContentStripper.StripNonLinkRegions(source.Content);
 
         Match[] wikilinkMatches;
@@ -1122,7 +1236,7 @@ sealed class VaultGraphModel
         foreach (var match in wikilinkMatches)
         {
             var rawTarget = match.Groups[1].Value;
-            if (TryResolveWikilinkTarget(source, rawTarget, byRelativeStem, byBaseName, out var resolved, out var warning) && resolved is not null)
+            if (TryResolveWikilinkTarget(source, rawTarget, byRelativeStem, byBaseName, comparer, out var resolved, out var warning) && resolved is not null)
             {
                 if (yielded.Add(resolved.Id))
                 {
@@ -1237,6 +1351,7 @@ sealed class VaultGraphModel
         string rawTarget,
         IReadOnlyDictionary<string, NoteRecord> byRelativeStem,
         IReadOnlyDictionary<string, NoteRecord[]> byBaseName,
+        StringComparer comparer,
         out NoteRecord? resolved,
         out string? warning)
     {
@@ -1260,6 +1375,10 @@ sealed class VaultGraphModel
             return false;
         }
 
+        var comparison = comparer == StringComparer.Ordinal
+            ? StringComparison.Ordinal
+            : StringComparison.OrdinalIgnoreCase;
+
         if (normalized.Contains('/'))
         {
             if (byRelativeStem.TryGetValue(normalized, out resolved))
@@ -1268,9 +1387,9 @@ sealed class VaultGraphModel
             }
 
             var suffixMatches = byRelativeStem
-                .Where(pair => pair.Key.EndsWith("/" + normalized, StringComparison.OrdinalIgnoreCase))
+                .Where(pair => pair.Key.EndsWith("/" + normalized, comparison))
                 .Select(pair => pair.Value)
-                .DistinctBy(note => note.Id, StringComparer.OrdinalIgnoreCase)
+                .DistinctBy(note => note.Id, comparer)
                 .ToArray();
 
             if (suffixMatches.Length == 1)
@@ -1291,9 +1410,12 @@ sealed class VaultGraphModel
                 return true;
             }
 
+            var orderedMatches = baseMatches
+                .OrderBy(match => match.RelativePath, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(match => match.RelativePath, StringComparer.Ordinal);
             warning =
                 $"Ambiguous wikilink in {source.RelativePath}: [[{rawTarget}]] -> " +
-                string.Join(", ", baseMatches.Select(match => match.RelativePath));
+                string.Join(", ", orderedMatches.Select(match => match.RelativePath));
             return false;
         }
 
@@ -1303,7 +1425,6 @@ sealed class VaultGraphModel
 
     private static string? ResolveEntryNote(
         string entryNote,
-        IReadOnlyDictionary<string, NoteRecord> notes,
         IReadOnlyDictionary<string, NoteRecord> byRelativeStem,
         IReadOnlyDictionary<string, NoteRecord[]> byBaseName)
     {
@@ -1331,15 +1452,16 @@ sealed class VaultGraphModel
     private static Dictionary<string, HashSet<string>> BuildAdjacency(
         IEnumerable<EdgeRecord> edges,
         Func<EdgeRecord, string> keySelector,
-        Func<EdgeRecord, string> valueSelector)
+        Func<EdgeRecord, string> valueSelector,
+        StringComparer comparer)
     {
-        var adjacency = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var adjacency = new Dictionary<string, HashSet<string>>(comparer);
         foreach (var edge in edges)
         {
             var key = keySelector(edge);
             if (!adjacency.TryGetValue(key, out var values))
             {
-                values = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                values = new HashSet<string>(comparer);
                 adjacency[key] = values;
             }
 
@@ -1354,9 +1476,10 @@ sealed class VaultGraphModel
         IReadOnlyDictionary<string, NoteRecord> notes,
         IReadOnlyDictionary<string, IReadOnlySet<GraphFamily>> familiesByNoteId,
         IReadOnlyDictionary<string, NoteRecord[]> byBaseName,
-        List<string> warnings)
+        List<string> warnings,
+        StringComparer comparer)
     {
-        var seeds = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { entryNoteId };
+        var seeds = new HashSet<string>(comparer) { entryNoteId };
         var entryFamilies = familiesByNoteId[entryNoteId];
         var entryNote = notes[entryNoteId];
 
@@ -1365,7 +1488,10 @@ sealed class VaultGraphModel
         // source tree map pull in the separate control-flow map.
         if (!entryFamilies.Any(family => string.Equals(entryNote.BaseName, family.GetDefaultRootTitle(), StringComparison.OrdinalIgnoreCase)))
         {
-            return seeds.OrderBy(id => id, StringComparer.OrdinalIgnoreCase).ToArray();
+            return seeds
+                .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(id => id, StringComparer.Ordinal)
+                .ToArray();
         }
 
         foreach (var family in Enum.GetValues<GraphFamily>())
@@ -1376,7 +1502,10 @@ sealed class VaultGraphModel
             }
 
             var rootTitle = family.GetDefaultRootTitle();
-            if (!byBaseName.TryGetValue(rootTitle, out var candidates))
+            var candidates = notes.Values
+                .Where(candidate => string.Equals(candidate.BaseName, rootTitle, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            if (candidates.Length == 0)
             {
                 continue;
             }
@@ -1398,14 +1527,18 @@ sealed class VaultGraphModel
             }
         }
 
-        return seeds.OrderBy(id => id, StringComparer.OrdinalIgnoreCase).ToArray();
+        return seeds
+            .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(id => id, StringComparer.Ordinal)
+            .ToArray();
     }
 
     private static HashSet<string> TraverseFromEntries(
         IReadOnlyCollection<string> entryNoteIds,
-        IReadOnlyDictionary<string, HashSet<string>> outgoing)
+        IReadOnlyDictionary<string, HashSet<string>> outgoing,
+        StringComparer comparer)
     {
-        var visited = new HashSet<string>(entryNoteIds, StringComparer.OrdinalIgnoreCase);
+        var visited = new HashSet<string>(entryNoteIds, comparer);
         var queue = new Queue<string>();
         foreach (var entryNoteId in entryNoteIds)
         {
@@ -1435,12 +1568,13 @@ sealed class VaultGraphModel
     private static Dictionary<string, int> CalculateDepths(
         IReadOnlyCollection<string> entryNoteIds,
         IReadOnlyDictionary<string, HashSet<string>> outgoing,
-        IReadOnlyCollection<string> included)
+        IReadOnlyCollection<string> included,
+        StringComparer comparer)
     {
         var depths = entryNoteIds.ToDictionary(
             id => id,
             _ => 0,
-            StringComparer.OrdinalIgnoreCase);
+            comparer);
 
         var queue = new Queue<string>(entryNoteIds);
 
@@ -1484,18 +1618,18 @@ sealed class VaultGraphModel
     }
 
     private static IReadOnlyList<GraphPartitionModel> BuildPartitions(
-        IReadOnlyDictionary<string, NoteRecord> notes,
         IReadOnlyDictionary<string, IReadOnlySet<GraphFamily>> familiesByNoteId,
         IReadOnlyList<EdgeRecord> filteredEdges,
         IReadOnlyDictionary<string, int> depths,
         IReadOnlyCollection<string> included,
-        string? entryNoteId)
+        string? entryNoteId,
+        StringComparer comparer)
     {
         var partitions = new List<GraphPartitionModel>();
 
         var sourceTreeNodes = included
             .Where(id => familiesByNoteId[id].Contains(GraphFamily.SourceTree))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            .ToHashSet(comparer);
 
         if (sourceTreeNodes.Count > 0)
         {
@@ -1506,7 +1640,7 @@ sealed class VaultGraphModel
             var sourceTreeRoles = sourceTreeNodes.ToDictionary(
                 id => id,
                 _ => GraphPartitionNodeRole.Primary,
-                StringComparer.OrdinalIgnoreCase);
+                comparer);
 
             partitions.Add(new GraphPartitionModel
             {
@@ -1517,12 +1651,13 @@ sealed class VaultGraphModel
                 Edges = sourceTreeEdges,
                 NodeRoles = sourceTreeRoles,
                 EntryNoteId = entryNoteId is not null && sourceTreeNodes.Contains(entryNoteId) ? entryNoteId : null,
+                PathComparer = comparer,
             });
         }
 
         var controlFlowPrimaryNodes = included
             .Where(id => familiesByNoteId[id].Contains(GraphFamily.ControlFlow))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            .ToHashSet(comparer);
 
         if (controlFlowPrimaryNodes.Count > 0)
         {
@@ -1532,12 +1667,12 @@ sealed class VaultGraphModel
                 .Select(edge => controlFlowPrimaryNodes.Contains(edge.SourceId) ? edge.TargetId : edge.SourceId)
                 .Where(id =>
                     !controlFlowPrimaryNodes.Contains(id) &&
-                    !string.Equals(id, entryNoteId, StringComparison.OrdinalIgnoreCase))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    !comparer.Equals(id, entryNoteId))
+                .ToHashSet(comparer);
 
             var controlFlowNodes = controlFlowPrimaryNodes
                 .Concat(controlFlowAnchorNodes)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                .ToHashSet(comparer);
 
             var controlFlowEdges = filteredEdges
                 .Where(edge =>
@@ -1546,7 +1681,7 @@ sealed class VaultGraphModel
                     (controlFlowPrimaryNodes.Contains(edge.SourceId) || controlFlowPrimaryNodes.Contains(edge.TargetId)))
                 .ToArray();
 
-            var roles = new Dictionary<string, GraphPartitionNodeRole>(StringComparer.OrdinalIgnoreCase);
+            var roles = new Dictionary<string, GraphPartitionNodeRole>(comparer);
             foreach (var nodeId in controlFlowPrimaryNodes)
             {
                 roles[nodeId] = GraphPartitionNodeRole.Primary;
@@ -1560,6 +1695,7 @@ sealed class VaultGraphModel
             var controlEntry = controlFlowPrimaryNodes
                 .OrderBy(id => depths.GetValueOrDefault(id, int.MaxValue))
                 .ThenBy(id => id, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(id => id, StringComparer.Ordinal)
                 .FirstOrDefault();
 
             partitions.Add(new GraphPartitionModel
@@ -1571,6 +1707,7 @@ sealed class VaultGraphModel
                 Edges = controlFlowEdges,
                 NodeRoles = roles,
                 EntryNoteId = controlEntry,
+                PathComparer = comparer,
             });
         }
 
@@ -1619,13 +1756,21 @@ sealed class GraphPartitionModel
     public required IReadOnlyList<EdgeRecord> Edges { get; init; }
     public required IReadOnlyDictionary<string, GraphPartitionNodeRole> NodeRoles { get; init; }
     public required string? EntryNoteId { get; init; }
+    public StringComparer PathComparer { get; init; } = PathBoundary.PathComparer;
 }
+
+sealed record BuiltLayoutGraph(
+    Graph Graph,
+    IReadOnlyDictionary<string, string> MsaglIdByNoteId,
+    IReadOnlyDictionary<string, string> NoteIdByMsaglId);
 
 static class GraphLayoutBuilder
 {
-    public static Graph Build(GraphPartitionModel partition, VaultGraphModel model, GraphGenerationRequest request)
+    public static BuiltLayoutGraph Build(GraphPartitionModel partition, VaultGraphModel model, GraphGenerationRequest request)
     {
-        var graph = new Graph($"{request.GraphTitle} - {partition.Title}")
+        var comparer = partition.PathComparer;
+        var graphTitle = TextSafety.StripIllegalXmlChars($"{request.GraphTitle} - {partition.Title}");
+        var graph = new Graph(graphTitle)
         {
             Attr =
             {
@@ -1637,20 +1782,28 @@ static class GraphLayoutBuilder
         };
 
         graph.LayoutAlgorithmSettings = CreateLayoutSettings(request.LayoutMode, partition);
-        var metricsByNodeId = new Dictionary<string, LabelMetrics>(StringComparer.OrdinalIgnoreCase);
+        var orderedNoteIds = partition.IncludedNoteIds
+            .OrderBy(id => model.DepthById.GetValueOrDefault(id, int.MaxValue))
+            .ThenBy(id => id, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(id => id, StringComparer.Ordinal)
+            .ToArray();
 
-        foreach (var noteId in partition.IncludedNoteIds.OrderBy(id => model.DepthById.GetValueOrDefault(id, int.MaxValue)).ThenBy(id => id, StringComparer.OrdinalIgnoreCase))
+        var (msaglIdByNoteId, noteIdByMsaglId) = SanitizeNodeIds(orderedNoteIds, comparer);
+        var metricsByMsaglId = new Dictionary<string, LabelMetrics>(StringComparer.Ordinal);
+
+        foreach (var noteId in orderedNoteIds)
         {
             var note = model.NotesById[noteId];
             var depth = model.DepthById.GetValueOrDefault(noteId, int.MaxValue);
-            var isRoot = string.Equals(noteId, partition.EntryNoteId, StringComparison.OrdinalIgnoreCase);
+            var isRoot = comparer.Equals(noteId, partition.EntryNoteId);
             var families = model.FamiliesByNoteId[noteId];
             var role = partition.NodeRoles[noteId];
             var label = CreateDisplayLabel(note);
             var metrics = LabelMetrics.Estimate(label, depth, isRoot, role == GraphPartitionNodeRole.Anchor);
-            metricsByNodeId[noteId] = metrics;
+            var msaglId = msaglIdByNoteId[noteId];
+            metricsByMsaglId[msaglId] = metrics;
 
-            var node = graph.AddNode(noteId);
+            var node = graph.AddNode(msaglId);
             node.LabelText = label;
             node.Attr.Shape = Shape.Box;
             ApplyNodeStyle(node, depth, isRoot, families, role, metrics);
@@ -1666,7 +1819,7 @@ static class GraphLayoutBuilder
 
         foreach (var edgeRecord in partition.Edges)
         {
-            var edge = graph.AddEdge(edgeRecord.SourceId, edgeRecord.TargetId);
+            var edge = graph.AddEdge(msaglIdByNoteId[edgeRecord.SourceId], msaglIdByNoteId[edgeRecord.TargetId]);
             var sourceRole = partition.NodeRoles[edgeRecord.SourceId];
             var targetRole = partition.NodeRoles[edgeRecord.TargetId];
             edge.Attr.Color = sourceRole == GraphPartitionNodeRole.Anchor || targetRole == GraphPartitionNodeRole.Anchor
@@ -1681,7 +1834,7 @@ static class GraphLayoutBuilder
 
         foreach (var drawingNode in graph.Nodes)
         {
-            var metrics = metricsByNodeId[drawingNode.Id];
+            var metrics = metricsByMsaglId[drawingNode.Id];
             drawingNode.GeometryNode.BoundaryCurve =
                 NodeBoundaryCurves.GetNodeBoundaryCurve(drawingNode, metrics.Width, metrics.Height);
 
@@ -1695,7 +1848,60 @@ static class GraphLayoutBuilder
         }
 
         LayoutHelpers.CalculateLayout(graph.GeometryGraph, graph.LayoutAlgorithmSettings, null);
-        return graph;
+        return new BuiltLayoutGraph(graph, msaglIdByNoteId, noteIdByMsaglId);
+    }
+
+    internal static (Dictionary<string, string> MsaglIdByNoteId, Dictionary<string, string> NoteIdByMsaglId) SanitizeNodeIds(
+        IReadOnlyList<string> orderedNoteIds,
+        StringComparer noteIdComparer)
+    {
+        var msaglIdByNoteId = new Dictionary<string, string>(noteIdComparer);
+        var noteIdByMsaglId = new Dictionary<string, string>(StringComparer.Ordinal);
+        var reservedMsaglIds = new HashSet<string>(StringComparer.Ordinal);
+
+        // First reserve all unmodified legal XML IDs so clean notes never get renamed when a
+        // dirty note collides with them after control-char stripping.
+        foreach (var noteId in orderedNoteIds)
+        {
+            var sanitized = TextSafety.StripIllegalXmlChars(noteId);
+            if (!string.IsNullOrEmpty(sanitized) && string.Equals(sanitized, noteId, StringComparison.Ordinal))
+            {
+                reservedMsaglIds.Add(sanitized);
+            }
+        }
+
+        var usedMsaglIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var noteId in orderedNoteIds)
+        {
+            var sanitized = TextSafety.StripIllegalXmlChars(noteId);
+            var isClean = !string.IsNullOrEmpty(sanitized) && string.Equals(sanitized, noteId, StringComparison.Ordinal);
+            var baseId = string.IsNullOrEmpty(sanitized) ? "node" : sanitized;
+
+            string candidate;
+            if (isClean && usedMsaglIds.Add(baseId))
+            {
+                candidate = baseId;
+            }
+            else if (!isClean && !reservedMsaglIds.Contains(baseId) && usedMsaglIds.Add(baseId))
+            {
+                candidate = baseId;
+            }
+            else
+            {
+                var suffix = 2;
+                do
+                {
+                    candidate = $"{baseId}~{suffix}";
+                    suffix++;
+                }
+                while (reservedMsaglIds.Contains(candidate) || !usedMsaglIds.Add(candidate));
+            }
+
+            msaglIdByNoteId[noteId] = candidate;
+            noteIdByMsaglId[candidate] = noteId;
+        }
+
+        return (msaglIdByNoteId, noteIdByMsaglId);
     }
 
     private static void ApplyNodeStyle(
@@ -1819,23 +2025,33 @@ sealed class LayoutReport
     public required IReadOnlyList<LayoutNodeRecord> Nodes { get; init; }
     public required IReadOnlyList<LayoutEdgeRecord> Edges { get; init; }
 
-    public static LayoutReport From(GraphPartitionModel partition, VaultGraphModel model, Graph graph, GraphGenerationRequest request)
+    [JsonIgnore]
+    internal StringComparer PathComparer { get; init; } = PathBoundary.PathComparer;
+
+    public static LayoutReport From(GraphPartitionModel partition, VaultGraphModel model, BuiltLayoutGraph builtGraph, GraphGenerationRequest request)
     {
-        var nodeLookup = graph.Nodes.ToDictionary(node => node.Id, StringComparer.OrdinalIgnoreCase);
+        var comparer = partition.PathComparer;
+        var graph = builtGraph.Graph;
+        var nodeLookup = graph.Nodes.ToDictionary(node => node.Id, StringComparer.Ordinal);
         var nodes = partition.IncludedNoteIds
             .OrderBy(id => model.DepthById.GetValueOrDefault(id, int.MaxValue))
             .ThenBy(id => id, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(id => id, StringComparer.Ordinal)
             .Select(id =>
             {
                 var note = model.NotesById[id];
-                var node = nodeLookup[id];
+                var msaglId = builtGraph.MsaglIdByNoteId[id];
+                var node = nodeLookup[msaglId];
                 return new LayoutNodeRecord
                 {
                     Id = id,
                     Title = note.BaseName,
                     RelativePath = note.RelativePath,
                     Depth = model.DepthById.GetValueOrDefault(id, -1),
-                    FamilyMembership = model.FamiliesByNoteId[id].Select(f => f.ToApiValue()).OrderBy(x => x).ToArray(),
+                    FamilyMembership = model.FamiliesByNoteId[id]
+                        .Select(f => f.ToApiValue())
+                        .OrderBy(x => x, StringComparer.Ordinal)
+                        .ToArray(),
                     Role = partition.NodeRoles[id].ToApiValue(),
                     Bounds = new BoundsRecord
                     {
@@ -1844,7 +2060,7 @@ sealed class LayoutReport
                         Width = node.BoundingBox.Width,
                         Height = node.BoundingBox.Height,
                     },
-                    IsEntry = string.Equals(id, partition.EntryNoteId, StringComparison.OrdinalIgnoreCase),
+                    IsEntry = comparer.Equals(id, partition.EntryNoteId),
                 };
             })
             .ToArray();
@@ -1852,8 +2068,8 @@ sealed class LayoutReport
         var edges = graph.Edges
             .Select(edge => new LayoutEdgeRecord
             {
-                SourceId = edge.SourceNode.Id,
-                TargetId = edge.TargetNode.Id,
+                SourceId = builtGraph.NoteIdByMsaglId.GetValueOrDefault(edge.SourceNode.Id, edge.SourceNode.Id),
+                TargetId = builtGraph.NoteIdByMsaglId.GetValueOrDefault(edge.TargetNode.Id, edge.TargetNode.Id),
                 Label = edge.LabelText,
             })
             .ToArray();
@@ -1871,6 +2087,7 @@ sealed class LayoutReport
             Warnings = model.Warnings,
             Nodes = nodes,
             Edges = edges,
+            PathComparer = comparer,
         };
     }
 }
@@ -1924,15 +2141,23 @@ sealed class CrossFamilyLinkReport
     {
         var links = model.CrossFamilyEdges
             .OrderBy(edge => edge.SourceId, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(edge => edge.SourceId, StringComparer.Ordinal)
             .ThenBy(edge => edge.TargetId, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(edge => edge.TargetId, StringComparer.Ordinal)
             .Select(edge => new CrossFamilyLinkRecord
             {
                 SourceId = edge.SourceId,
                 SourceTitle = model.NotesById[edge.SourceId].BaseName,
-                SourceFamilies = model.FamiliesByNoteId[edge.SourceId].Select(f => f.ToApiValue()).OrderBy(x => x).ToArray(),
+                SourceFamilies = model.FamiliesByNoteId[edge.SourceId]
+                    .Select(f => f.ToApiValue())
+                    .OrderBy(x => x, StringComparer.Ordinal)
+                    .ToArray(),
                 TargetId = edge.TargetId,
                 TargetTitle = model.NotesById[edge.TargetId].BaseName,
-                TargetFamilies = model.FamiliesByNoteId[edge.TargetId].Select(f => f.ToApiValue()).OrderBy(x => x).ToArray(),
+                TargetFamilies = model.FamiliesByNoteId[edge.TargetId]
+                    .Select(f => f.ToApiValue())
+                    .OrderBy(x => x, StringComparer.Ordinal)
+                    .ToArray(),
             })
             .ToArray();
 
@@ -2341,6 +2566,31 @@ static class PathBoundary
 
 static class TextSafety
 {
+    private static readonly Regex NumericCharRefPattern = new(
+        @"&#(?:[xX]([0-9A-Fa-f]+)|([0-9]+));",
+        RegexOptions.Compiled,
+        TimeSpan.FromSeconds(1));
+
+    public static string SanitizeXmlOutput(string value) =>
+        StripIllegalXmlCharRefs(StripIllegalXmlChars(value));
+
+    public static string StripIllegalXmlCharRefs(string value)
+    {
+        if (string.IsNullOrEmpty(value) || !value.Contains("&#", StringComparison.Ordinal))
+        {
+            return value;
+        }
+
+        return NumericCharRefPattern.Replace(value, static match =>
+        {
+            int codePoint;
+            var parsed = match.Groups[1].Success
+                ? int.TryParse(match.Groups[1].Value, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out codePoint)
+                : int.TryParse(match.Groups[2].Value, NumberStyles.None, CultureInfo.InvariantCulture, out codePoint);
+            return parsed && IsLegalXmlCodePoint(codePoint) ? match.Value : string.Empty;
+        });
+    }
+
     public static string StripIllegalXmlChars(string value)
     {
         if (string.IsNullOrEmpty(value))
@@ -2419,11 +2669,15 @@ static class TextSafety
         string.IsNullOrEmpty(value) ? 0 : new StringInfo(value).LengthInTextElements;
 
     private static bool IsLegalXmlChar(char ch) =>
-        ch == 0x9 ||
-        ch == 0xA ||
-        ch == 0xD ||
-        (ch >= 0x20 && ch <= 0xD7FF) ||
-        (ch >= 0xE000 && ch <= 0xFFFD);
+        IsLegalXmlCodePoint(ch);
+
+    private static bool IsLegalXmlCodePoint(int codePoint) =>
+        codePoint == 0x9 ||
+        codePoint == 0xA ||
+        codePoint == 0xD ||
+        (codePoint >= 0x20 && codePoint <= 0xD7FF) ||
+        (codePoint >= 0xE000 && codePoint <= 0xFFFD) ||
+        (codePoint >= 0x10000 && codePoint <= 0x10FFFF);
 }
 
 static class MarkdownContentStripper
@@ -2862,7 +3116,13 @@ static class FrontMatterGraphFamilyParser
 
 sealed class StringTupleComparer : IEqualityComparer<(string left, string right)>
 {
+    public static readonly StringTupleComparer Ordinal = new(StringComparer.Ordinal);
     public static readonly StringTupleComparer OrdinalIgnoreCase = new(StringComparer.OrdinalIgnoreCase);
+
+    public static StringTupleComparer For(StringComparer comparer) =>
+        ReferenceEquals(comparer, StringComparer.Ordinal) ? Ordinal :
+        ReferenceEquals(comparer, StringComparer.OrdinalIgnoreCase) ? OrdinalIgnoreCase :
+        new StringTupleComparer(comparer);
 
     private readonly StringComparer _comparer;
 

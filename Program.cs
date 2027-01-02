@@ -1,4 +1,6 @@
 using System.ComponentModel;
+using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.DependencyInjection;
@@ -26,9 +28,48 @@ static class McpServerMode
 
     public static async Task<int> RunAsync(string[] args)
     {
-        var filteredArgs = args
-            .Where(arg => !string.Equals(arg, "--mcp", StringComparison.OrdinalIgnoreCase))
-            .ToArray();
+        string? allowedRoot = null;
+        var filteredList = new List<string>();
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (string.Equals(args[i], "--mcp", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (string.Equals(args[i], "--allowed-root", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length)
+                {
+                    Console.Error.WriteLine("Missing value for '--allowed-root'.");
+                    return 1;
+                }
+
+                allowedRoot = args[++i];
+                continue;
+            }
+
+            filteredList.Add(args[i]);
+        }
+
+        if (!string.IsNullOrWhiteSpace(allowedRoot))
+        {
+            try
+            {
+                McpServerPolicy.AllowedRoot = PathBoundary.NormalizeAllowedRoot(allowedRoot);
+            }
+            catch (ArgumentException ex)
+            {
+                Console.Error.WriteLine(ex.Message);
+                return 1;
+            }
+        }
+        else
+        {
+            McpServerPolicy.AllowedRoot = null;
+        }
+
+        var filteredArgs = filteredList.ToArray();
 
         var builder = Host.CreateApplicationBuilder(filteredArgs);
         builder.Logging.ClearProviders();
@@ -100,7 +141,7 @@ static class ProgramEntry
         Console.WriteLine("""
 Usage:
   norn --vault-root <path> [--output-dir <path>] [--entry-note <name>] [--layout sugiyama|mds] [--renderer msagl|rich] [--include-unreachable]
-  norn --mcp
+  norn --mcp [--allowed-root <path>]
 
 Examples:
   norn --vault-root "E:\Projects\Aetheria-Economy\Aetheria\Source Tree Map" --entry-note "Source Tree Map"
@@ -216,22 +257,70 @@ sealed record GraphGenerationRequest(
         string? entryNote,
         LayoutMode layoutMode,
         RendererMode rendererMode,
-        bool includeUnreachable)
+        bool includeUnreachable,
+        string? allowedRoot = null)
     {
         if (string.IsNullOrWhiteSpace(vaultRoot))
         {
             throw new ArgumentException("Missing required vault root.");
         }
 
+        if (vaultRoot.Contains('\0'))
+        {
+            throw new ArgumentException("Vault root must not contain NUL characters.");
+        }
+
+        if (PathBoundary.IsUncOrDevicePath(vaultRoot))
+        {
+            throw new ArgumentException($"UNC and device paths are not allowed for vault root: {vaultRoot}");
+        }
+
         var normalizedVaultRoot = Path.GetFullPath(vaultRoot);
+        if (PathBoundary.IsUncOrDevicePath(normalizedVaultRoot))
+        {
+            throw new ArgumentException($"UNC and device paths are not allowed for vault root: {normalizedVaultRoot}");
+        }
+
         if (!Directory.Exists(normalizedVaultRoot))
         {
             throw new ArgumentException($"Vault root does not exist: {normalizedVaultRoot}");
         }
 
+        if (!string.IsNullOrWhiteSpace(outputDirectory))
+        {
+            if (outputDirectory.Contains('\0'))
+            {
+                throw new ArgumentException("Output directory must not contain NUL characters.");
+            }
+
+            if (PathBoundary.IsUncOrDevicePath(outputDirectory))
+            {
+                throw new ArgumentException($"UNC and device paths are not allowed for output directory: {outputDirectory}");
+            }
+        }
+
         var normalizedOutput = string.IsNullOrWhiteSpace(outputDirectory)
             ? Path.Combine(Environment.CurrentDirectory, "out")
             : Path.GetFullPath(outputDirectory);
+
+        if (PathBoundary.IsUncOrDevicePath(normalizedOutput))
+        {
+            throw new ArgumentException($"UNC and device paths are not allowed for output directory: {normalizedOutput}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(allowedRoot))
+        {
+            var normalizedAllowedRoot = PathBoundary.NormalizeAllowedRoot(allowedRoot);
+            if (!PathBoundary.IsWithinDirectory(normalizedVaultRoot, normalizedAllowedRoot))
+            {
+                throw new ArgumentException($"Vault root '{normalizedVaultRoot}' is outside allowed root '{normalizedAllowedRoot}'.");
+            }
+
+            if (!PathBoundary.IsWithinDirectory(normalizedOutput, normalizedAllowedRoot))
+            {
+                throw new ArgumentException($"Output directory '{normalizedOutput}' is outside allowed root '{normalizedAllowedRoot}'.");
+            }
+        }
 
         var normalizedEntryNote = string.IsNullOrWhiteSpace(entryNote) ? null : entryNote.Trim();
 
@@ -268,13 +357,19 @@ static class GraphGenerator
             var richSvgPath = Path.Combine(outputDirectory.FullName, $"{slug}.rich.svg");
             var jsonPath = Path.Combine(outputDirectory.FullName, $"{slug}.json");
 
-            await using (var svgStream = File.Create(msaglSvgPath))
+            using (var svgStream = new MemoryStream())
             {
                 var writer = new SvgGraphWriter(svgStream, drawingGraph)
                 {
                     Precision = 2,
                 };
                 writer.Write();
+                var msaglSvg = Encoding.UTF8.GetString(svgStream.ToArray()).TrimStart('\uFEFF');
+                await File.WriteAllTextAsync(
+                    msaglSvgPath,
+                    TextSafety.StripIllegalXmlChars(msaglSvg),
+                    new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+                    cancellationToken);
             }
 
             var report = LayoutReport.From(partition, model, drawingGraph, request);
@@ -409,6 +504,22 @@ static class RendererModeExtensions
         };
 }
 
+static class McpServerPolicy
+{
+    public static string? AllowedRoot { get; set; }
+
+    public static string? GetEffectiveAllowedRoot()
+    {
+        if (!string.IsNullOrWhiteSpace(AllowedRoot))
+        {
+            return AllowedRoot;
+        }
+
+        var env = Environment.GetEnvironmentVariable("NORN_ALLOWED_ROOT");
+        return string.IsNullOrWhiteSpace(env) ? null : env;
+    }
+}
+
 [McpServerToolType]
 sealed class NornMcpTools
 {
@@ -416,7 +527,7 @@ sealed class NornMcpTools
         Name = "generate_obsidian_graph_layout",
         Title = "Generate Obsidian Graph Layout",
         UseStructuredContent = true,
-        Destructive = false,
+        Destructive = true,
         Idempotent = true,
         OpenWorld = false,
         ReadOnly = false)]
@@ -438,15 +549,12 @@ sealed class NornMcpTools
                 entryNote,
                 LayoutModeExtensions.Parse(layout),
                 RendererModeExtensions.Parse(renderer),
-                includeUnreachable);
+                includeUnreachable,
+                allowedRoot: McpServerPolicy.GetEffectiveAllowedRoot());
 
             return await GraphGenerator.GenerateAsync(request, cancellationToken);
         }
-        catch (ArgumentException ex)
-        {
-            throw new McpException(ex.Message);
-        }
-        catch (InvalidOperationException ex)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException)
         {
             throw new McpException(ex.Message);
         }
@@ -479,28 +587,63 @@ sealed class VaultGraphModel
     public required IReadOnlyList<EdgeRecord> CrossFamilyEdges { get; init; }
     public required IReadOnlyList<string> Warnings { get; init; }
 
+    private static readonly HashSet<string> SkippedDirectories = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".git",
+        ".obsidian",
+        ".trash",
+        "node_modules",
+    };
+
     public static VaultGraphModel Load(string vaultRoot, string? entryNote, bool includeUnreachable)
     {
+        var canonicalVaultRoot = Path.GetFullPath(vaultRoot);
         var warnings = new List<string>();
-        var noteFiles = Directory
-            .EnumerateFiles(vaultRoot, "*.md", SearchOption.AllDirectories)
-            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+        var noteFiles = EnumerateMarkdownFiles(canonicalVaultRoot, warnings);
 
-        if (noteFiles.Length == 0)
+        if (noteFiles.Count == 0)
         {
-            throw new InvalidOperationException($"No markdown notes were found under '{vaultRoot}'.");
+            throw new InvalidOperationException($"No markdown notes were found under '{canonicalVaultRoot}'.");
         }
 
-        var notes = noteFiles
-            .Select(path => NoteRecord.FromFile(vaultRoot, path))
-            .ToDictionary(note => note.Id, note => note, StringComparer.OrdinalIgnoreCase);
+        var notes = new Dictionary<string, NoteRecord>(StringComparer.OrdinalIgnoreCase);
+        var byRelativeStem = new Dictionary<string, NoteRecord>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var path in noteFiles)
+        {
+            NoteRecord note;
+            try
+            {
+                note = NoteRecord.FromFile(canonicalVaultRoot, path);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                warnings.Add($"Skipped unreadable note '{path}': {ex.Message}");
+                continue;
+            }
+
+            if (!notes.TryAdd(note.Id, note))
+            {
+                warnings.Add($"Case-colliding note path skipped: {note.RelativePath} (conflicts with {notes[note.Id].RelativePath})");
+                continue;
+            }
+
+            if (!byRelativeStem.TryAdd(note.RelativeStem, note))
+            {
+                warnings.Add($"Case-colliding note stem skipped: {note.RelativePath} (conflicts with {byRelativeStem[note.RelativeStem].RelativePath})");
+            }
+        }
+
+        if (notes.Count == 0)
+        {
+            throw new InvalidOperationException($"No readable markdown notes were found under '{canonicalVaultRoot}'.");
+        }
+
         var familiesByNoteId = notes.Values.ToDictionary(
             note => note.Id,
             NoteFamilyClassifier.Classify,
             StringComparer.OrdinalIgnoreCase);
 
-        var byRelativeStem = notes.Values.ToDictionary(note => note.RelativeStem, note => note, StringComparer.OrdinalIgnoreCase);
         var byBaseName = notes.Values
             .GroupBy(note => note.BaseName, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.OrdinalIgnoreCase);
@@ -538,7 +681,7 @@ sealed class VaultGraphModel
 
         var seedNoteIds = entryNoteId is null
             ? Array.Empty<string>()
-            : ResolveSeedNotes(entryNoteId, notes, familiesByNoteId, byBaseName);
+            : ResolveSeedNotes(entryNoteId, notes, familiesByNoteId, byBaseName, warnings);
 
         var included = includeUnreachable || entryNoteId is null
             ? new HashSet<string>(notes.Keys, StringComparer.OrdinalIgnoreCase)
@@ -547,14 +690,6 @@ sealed class VaultGraphModel
         var depths = entryNoteId is null
             ? notes.Keys.ToDictionary(id => id, _ => 0, StringComparer.OrdinalIgnoreCase)
             : CalculateDepths(seedNoteIds, outgoing, included);
-
-        if (includeUnreachable && entryNoteId is not null)
-        {
-            foreach (var noteId in notes.Keys.Where(id => !depths.ContainsKey(id)))
-            {
-                depths[noteId] = -1;
-            }
-        }
 
         var filteredEdges = edges
             .Where(edge => included.Contains(edge.SourceId) && included.Contains(edge.TargetId))
@@ -566,6 +701,7 @@ sealed class VaultGraphModel
         var referencedOnlyIncoming = included
             .Where(id => entryNoteId is not null)
             .Where(id => !depths.ContainsKey(id))
+            .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
         foreach (var orphan in referencedOnlyIncoming)
@@ -577,7 +713,7 @@ sealed class VaultGraphModel
 
         return new VaultGraphModel
         {
-            VaultRoot = vaultRoot,
+            VaultRoot = canonicalVaultRoot,
             EntryNoteId = entryNoteId,
             SeedNoteIds = seedNoteIds,
             NotesById = notes,
@@ -591,6 +727,117 @@ sealed class VaultGraphModel
         };
     }
 
+    internal static IReadOnlyList<string> EnumerateMarkdownFiles(string vaultRoot, List<string> warnings)
+    {
+        var canonicalVaultRoot = PathBoundary.ResolveRealPath(Path.GetFullPath(vaultRoot));
+        var results = new List<string>();
+        var visitedDirs = new HashSet<string>(PathBoundary.PathComparer) { canonicalVaultRoot };
+        var stack = new Stack<string>();
+        stack.Push(Path.GetFullPath(vaultRoot));
+
+        var enumOptions = new EnumerationOptions
+        {
+            IgnoreInaccessible = true,
+            ReturnSpecialDirectories = false,
+            RecurseSubdirectories = false,
+            MatchCasing = MatchCasing.CaseInsensitive,
+        };
+
+        while (stack.Count > 0)
+        {
+            var currentDir = stack.Pop();
+            IEnumerable<FileSystemInfo> entries;
+            try
+            {
+                entries = new DirectoryInfo(currentDir).EnumerateFileSystemInfos("*", enumOptions).ToArray();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                warnings.Add($"Skipped inaccessible directory '{currentDir}': {ex.Message}");
+                continue;
+            }
+
+            foreach (var entry in entries)
+            {
+                try
+                {
+                    if (entry is DirectoryInfo dir)
+                    {
+                        if (SkippedDirectories.Contains(dir.Name))
+                        {
+                            continue;
+                        }
+
+                        string realDirPath;
+                        if (dir.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                        {
+                            var target = dir.ResolveLinkTarget(returnFinalTarget: true);
+                            if (target is null || !Directory.Exists(target.FullName))
+                            {
+                                warnings.Add($"Skipped dangling directory link '{dir.FullName}'.");
+                                continue;
+                            }
+
+                            realDirPath = Path.GetFullPath(target.FullName);
+                            if (!PathBoundary.IsWithinDirectory(realDirPath, canonicalVaultRoot))
+                            {
+                                warnings.Add($"Skipped directory link escaping vault root: '{dir.FullName}' -> '{realDirPath}'.");
+                                continue;
+                            }
+                        }
+                        else
+                        {
+                            realDirPath = Path.GetFullPath(dir.FullName);
+                        }
+
+                        if (!visitedDirs.Add(realDirPath))
+                        {
+                            warnings.Add($"Skipped directory cycle: '{dir.FullName}' -> '{realDirPath}'.");
+                            continue;
+                        }
+
+                        stack.Push(dir.FullName);
+                    }
+                    else if (entry is FileInfo file)
+                    {
+                        if (!string.Equals(file.Extension, ".md", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        if (file.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                        {
+                            var target = file.ResolveLinkTarget(returnFinalTarget: true);
+                            if (target is null || !File.Exists(target.FullName))
+                            {
+                                warnings.Add($"Skipped dangling file link '{file.FullName}'.");
+                                continue;
+                            }
+
+                            var realFilePath = Path.GetFullPath(target.FullName);
+                            if (!PathBoundary.IsWithinDirectory(realFilePath, canonicalVaultRoot))
+                            {
+                                warnings.Add($"Skipped file link escaping vault root: '{file.FullName}' -> '{realFilePath}'.");
+                                continue;
+                            }
+                        }
+
+                        results.Add(file.FullName);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    warnings.Add($"Skipped inaccessible entry '{entry.FullName}': {ex.Message}");
+                }
+            }
+        }
+
+        return results
+            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(path => path, StringComparer.Ordinal)
+            .ToArray();
+    }
+
     private static IEnumerable<string> ExtractTargets(
         NoteRecord source,
         IReadOnlyDictionary<string, NoteRecord> notes,
@@ -599,58 +846,135 @@ sealed class VaultGraphModel
         List<string> warnings)
     {
         var yielded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var scannableContent = MarkdownContentStripper.StripNonLinkRegions(source.Content);
 
-        foreach (Match match in LinkPatterns.Wikilinks.Matches(source.Content))
+        MatchCollection wikilinkMatches;
+        try
         {
-            var rawTarget = match.Groups[1].Value;
-            if (TryResolveWikilinkTarget(source, rawTarget, byRelativeStem, byBaseName, out var resolved, out var warning) && resolved is not null)
+            wikilinkMatches = LinkPatterns.Wikilinks.Matches(scannableContent);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            warnings.Add($"Wikilink regex timed out in {source.RelativePath}.");
+            wikilinkMatches = null!;
+        }
+
+        if (wikilinkMatches is not null)
+        {
+            foreach (Match match in wikilinkMatches)
             {
-                if (yielded.Add(resolved.Id))
+                var rawTarget = match.Groups[1].Value;
+                if (TryResolveWikilinkTarget(source, rawTarget, byRelativeStem, byBaseName, out var resolved, out var warning) && resolved is not null)
                 {
-                    yield return resolved.Id;
+                    if (yielded.Add(resolved.Id))
+                    {
+                        yield return resolved.Id;
+                    }
                 }
-            }
-            else if (warning is not null)
-            {
-                warnings.Add(warning);
+                else if (warning is not null)
+                {
+                    warnings.Add(warning);
+                }
             }
         }
 
-        foreach (Match match in LinkPatterns.MarkdownLinks.Matches(source.Content))
+        MatchCollection markdownMatches;
+        try
         {
-            var rawTarget = match.Groups[1].Value;
-            if (rawTarget.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                rawTarget.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
-                rawTarget.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase) ||
-                rawTarget.StartsWith("#", StringComparison.Ordinal))
-            {
-                continue;
-            }
+            markdownMatches = LinkPatterns.MarkdownLinks.Matches(scannableContent);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            warnings.Add($"Markdown link regex timed out in {source.RelativePath}.");
+            markdownMatches = null!;
+        }
 
-            var resolvedPath = Path.GetFullPath(Path.Combine(source.DirectoryPath, rawTarget));
-            var relativePath = Path.GetRelativePath(source.VaultRoot, resolvedPath);
-            if (Path.IsPathRooted(relativePath) ||
-                relativePath == ".." ||
-                relativePath.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
-                relativePath.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal) ||
-                !resolvedPath.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
+        if (markdownMatches is not null)
+        {
+            foreach (Match match in markdownMatches)
             {
-                continue;
-            }
-
-            var relativeStem = NormalizePathStem(relativePath, out _);
-            if (byRelativeStem.TryGetValue(relativeStem, out var resolved))
-            {
-                if (yielded.Add(resolved.Id))
+                var rawTarget = match.Groups[1].Value;
+                if (!TryResolveMarkdownLinkStem(source, rawTarget, out var relativeStem))
                 {
-                    yield return resolved.Id;
+                    continue;
                 }
+
+                if (byRelativeStem.TryGetValue(relativeStem!, out var resolved))
+                {
+                    if (yielded.Add(resolved.Id))
+                    {
+                        yield return resolved.Id;
+                    }
+                }
+                else
+                {
+                    warnings.Add($"Unresolved markdown link in {source.RelativePath}: {rawTarget}");
+                }
+            }
+        }
+    }
+
+    internal static bool TryResolveMarkdownLinkStem(NoteRecord source, string rawTarget, out string? relativeStem)
+    {
+        relativeStem = null;
+        if (string.IsNullOrWhiteSpace(rawTarget))
+        {
+            return false;
+        }
+
+        var trimmed = rawTarget.Trim();
+        if (trimmed.Contains('\0'))
+        {
+            return false;
+        }
+
+        if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("#", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (PathBoundary.IsUncOrDevicePath(trimmed))
+        {
+            return false;
+        }
+
+        // Reject Windows drive-qualified paths (both drive-relative like "C:note.md" and rooted like "C:\note.md").
+        if (PathBoundary.HasWindowsDrivePrefix(trimmed))
+        {
+            return false;
+        }
+
+        var canonicalVaultRoot = Path.GetFullPath(source.VaultRoot);
+        string resolvedPath;
+        try
+        {
+            if (trimmed.StartsWith('/') || trimmed.StartsWith('\\'))
+            {
+                var rootRelative = trimmed.TrimStart('/', '\\');
+                resolvedPath = Path.GetFullPath(Path.Combine(canonicalVaultRoot, rootRelative));
             }
             else
             {
-                warnings.Add($"Unresolved markdown link in {source.RelativePath}: {rawTarget}");
+                resolvedPath = Path.GetFullPath(Path.Combine(source.DirectoryPath, trimmed));
             }
         }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+
+        if (!PathBoundary.IsWithinDirectory(resolvedPath, canonicalVaultRoot) ||
+            !resolvedPath.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var relativePath = Path.GetRelativePath(canonicalVaultRoot, resolvedPath);
+        relativeStem = NormalizePathStem(relativePath, out _);
+        return !string.IsNullOrWhiteSpace(relativeStem);
     }
 
     private static bool TryResolveWikilinkTarget(
@@ -774,7 +1098,8 @@ sealed class VaultGraphModel
         string entryNoteId,
         IReadOnlyDictionary<string, NoteRecord> notes,
         IReadOnlyDictionary<string, IReadOnlySet<GraphFamily>> familiesByNoteId,
-        IReadOnlyDictionary<string, NoteRecord[]> byBaseName)
+        IReadOnlyDictionary<string, NoteRecord[]> byBaseName,
+        List<string> warnings)
     {
         var seeds = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { entryNoteId };
         var entryFamilies = familiesByNoteId[entryNoteId];
@@ -801,10 +1126,20 @@ sealed class VaultGraphModel
                 continue;
             }
 
-            var match = candidates.SingleOrDefault(candidate => familiesByNoteId[candidate.Id].Contains(family));
-            if (match is not null)
+            var matches = candidates
+                .Where(candidate => familiesByNoteId[candidate.Id].Contains(family))
+                .OrderBy(candidate => candidate.Id, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(candidate => candidate.Id, StringComparer.Ordinal)
+                .ToArray();
+            if (matches.Length == 1)
             {
-                seeds.Add(match.Id);
+                seeds.Add(matches[0].Id);
+            }
+            else if (matches.Length > 1)
+            {
+                warnings.Add(
+                    $"Ambiguous sibling family root for '{rootTitle}': " +
+                    string.Join(", ", matches.Select(match => match.RelativePath)));
             }
         }
 
@@ -907,25 +1242,28 @@ sealed class VaultGraphModel
             .Where(id => familiesByNoteId[id].Contains(GraphFamily.SourceTree))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        var sourceTreeEdges = filteredEdges
-            .Where(edge => sourceTreeNodes.Contains(edge.SourceId) && sourceTreeNodes.Contains(edge.TargetId))
-            .ToArray();
-
-        var sourceTreeRoles = sourceTreeNodes.ToDictionary(
-            id => id,
-            _ => GraphPartitionNodeRole.Primary,
-            StringComparer.OrdinalIgnoreCase);
-
-        partitions.Add(new GraphPartitionModel
+        if (sourceTreeNodes.Count > 0)
         {
-            Key = "source-tree",
-            Title = "Source Tree Graph",
-            Family = GraphFamily.SourceTree,
-            IncludedNoteIds = sourceTreeNodes,
-            Edges = sourceTreeEdges,
-            NodeRoles = sourceTreeRoles,
-            EntryNoteId = entryNoteId is not null && sourceTreeNodes.Contains(entryNoteId) ? entryNoteId : null,
-        });
+            var sourceTreeEdges = filteredEdges
+                .Where(edge => sourceTreeNodes.Contains(edge.SourceId) && sourceTreeNodes.Contains(edge.TargetId))
+                .ToArray();
+
+            var sourceTreeRoles = sourceTreeNodes.ToDictionary(
+                id => id,
+                _ => GraphPartitionNodeRole.Primary,
+                StringComparer.OrdinalIgnoreCase);
+
+            partitions.Add(new GraphPartitionModel
+            {
+                Key = "source-tree",
+                Title = "Source Tree Graph",
+                Family = GraphFamily.SourceTree,
+                IncludedNoteIds = sourceTreeNodes,
+                Edges = sourceTreeEdges,
+                NodeRoles = sourceTreeRoles,
+                EntryNoteId = entryNoteId is not null && sourceTreeNodes.Contains(entryNoteId) ? entryNoteId : null,
+            });
+        }
 
         var controlFlowPrimaryNodes = included
             .Where(id => familiesByNoteId[id].Contains(GraphFamily.ControlFlow))
@@ -1046,10 +1384,10 @@ static class GraphLayoutBuilder
         graph.LayoutAlgorithmSettings = CreateLayoutSettings(request.LayoutMode, partition);
         var metricsByNodeId = new Dictionary<string, LabelMetrics>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var noteId in partition.IncludedNoteIds.OrderBy(id => model.DepthById.GetValueOrDefault(id)).ThenBy(id => id, StringComparer.OrdinalIgnoreCase))
+        foreach (var noteId in partition.IncludedNoteIds.OrderBy(id => model.DepthById.GetValueOrDefault(id, int.MaxValue)).ThenBy(id => id, StringComparer.OrdinalIgnoreCase))
         {
             var note = model.NotesById[noteId];
-            var depth = model.DepthById.GetValueOrDefault(noteId, -1);
+            var depth = model.DepthById.GetValueOrDefault(noteId, int.MaxValue);
             var isRoot = string.Equals(noteId, partition.EntryNoteId, StringComparison.OrdinalIgnoreCase);
             var families = model.FamiliesByNoteId[noteId];
             var role = partition.NodeRoles[noteId];
@@ -1134,7 +1472,7 @@ static class GraphLayoutBuilder
         {
             node.Attr.FillColor = depth switch
             {
-                <= 1 => Color.MistyRose,
+                >= 0 and <= 1 => Color.MistyRose,
                 2 => Color.Linen,
                 _ => Color.SeaShell,
             };
@@ -1186,7 +1524,8 @@ static class GraphLayoutBuilder
 
     private static string CreateDisplayLabel(NoteRecord note)
     {
-        return note.BaseName.Length <= 36 ? note.BaseName : $"{note.BaseName[..33]}...";
+        var sanitized = TextSafety.StripIllegalXmlChars(note.BaseName);
+        return TextSafety.TruncateWithEllipsis(sanitized, 36);
     }
 }
 
@@ -1229,7 +1568,7 @@ sealed class LayoutReport
     {
         var nodeLookup = graph.Nodes.ToDictionary(node => node.Id, StringComparer.OrdinalIgnoreCase);
         var nodes = partition.IncludedNoteIds
-            .OrderBy(id => model.DepthById.GetValueOrDefault(id))
+            .OrderBy(id => model.DepthById.GetValueOrDefault(id, int.MaxValue))
             .ThenBy(id => id, StringComparer.OrdinalIgnoreCase)
             .Select(id =>
             {
@@ -1362,8 +1701,460 @@ sealed class CrossFamilyLinkRecord
 
 static class LinkPatterns
 {
-    public static readonly Regex Wikilinks = new(@"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]", RegexOptions.Compiled);
-    public static readonly Regex MarkdownLinks = new(@"\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)", RegexOptions.Compiled);
+    private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(1);
+
+    public static readonly Regex Wikilinks = new(
+        @"\[\[([^\]|#\r\n]+)(?:#[^\]|\r\n]+)?(?:\|[^\]\r\n]+)?\]\]",
+        RegexOptions.Compiled,
+        MatchTimeout);
+
+    public static readonly Regex MarkdownLinks = new(
+        @"\[[^\]\r\n]+\]\(([^)#\r\n]+)(?:#[^)\r\n]+)?\)",
+        RegexOptions.Compiled,
+        MatchTimeout);
+}
+
+static class PathBoundary
+{
+    public static StringComparer PathComparer =>
+        OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+
+    public static bool IsUncOrDevicePath(string raw)
+    {
+        if (raw.StartsWith(@"\\", StringComparison.Ordinal) ||
+            raw.StartsWith("//", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (raw.Length >= 2 &&
+            ((raw[0] == '\\' && raw[1] == '/') || (raw[0] == '/' && raw[1] == '\\')))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    public static bool HasWindowsDrivePrefix(string raw) =>
+        raw.Length >= 2 && char.IsAsciiLetter(raw[0]) && raw[1] == ':';
+
+    public static string NormalizeAllowedRoot(string allowedRoot)
+    {
+        if (string.IsNullOrWhiteSpace(allowedRoot))
+        {
+            throw new ArgumentException("Allowed root must not be empty.");
+        }
+
+        if (allowedRoot.Contains('\0'))
+        {
+            throw new ArgumentException("Allowed root must not contain NUL characters.");
+        }
+
+        if (IsUncOrDevicePath(allowedRoot))
+        {
+            throw new ArgumentException($"UNC and device paths are not allowed for allowed root: {allowedRoot}");
+        }
+
+        var full = Path.GetFullPath(allowedRoot);
+        if (IsUncOrDevicePath(full))
+        {
+            throw new ArgumentException($"UNC and device paths are not allowed for allowed root: {full}");
+        }
+
+        return full;
+    }
+
+    public static string ResolveRealPath(string fullPath)
+    {
+        try
+        {
+            var info = new DirectoryInfo(fullPath);
+            var target = info.ResolveLinkTarget(returnFinalTarget: true);
+            if (target is not null)
+            {
+                return Path.GetFullPath(target.FullName);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Fall back to the normalized full path if link target resolution fails.
+        }
+
+        return fullPath;
+    }
+
+    public static bool IsWithinDirectory(string candidatePath, string rootDirectory)
+    {
+        var relative = Path.GetRelativePath(rootDirectory, candidatePath);
+        return !Path.IsPathRooted(relative) &&
+               relative != ".." &&
+               !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) &&
+               !relative.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal);
+    }
+}
+
+static class TextSafety
+{
+    public static string StripIllegalXmlChars(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return value;
+        }
+
+        StringBuilder? builder = null;
+        for (var i = 0; i < value.Length; i++)
+        {
+            var ch = value[i];
+            if (char.IsHighSurrogate(ch))
+            {
+                if (i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]))
+                {
+                    builder?.Append(ch);
+                    builder?.Append(value[i + 1]);
+                    i++;
+                    continue;
+                }
+
+                builder ??= new StringBuilder(value.Length).Append(value, 0, i);
+                continue;
+            }
+
+            if (char.IsLowSurrogate(ch) || !IsLegalXmlChar(ch))
+            {
+                builder ??= new StringBuilder(value.Length).Append(value, 0, i);
+                continue;
+            }
+
+            builder?.Append(ch);
+        }
+
+        return builder is null ? value : builder.ToString();
+    }
+
+    public static string TruncateWithEllipsis(string value, int maxTextElements, string ellipsis = "...")
+    {
+        if (string.IsNullOrEmpty(value) || maxTextElements <= 0)
+        {
+            return string.Empty;
+        }
+
+        var count = new StringInfo(value).LengthInTextElements;
+        if (count <= maxTextElements)
+        {
+            return value;
+        }
+
+        var ellipsisLength = new StringInfo(ellipsis).LengthInTextElements;
+        var keep = Math.Max(1, maxTextElements - ellipsisLength);
+        return TakeTextElements(value, keep) + ellipsis;
+    }
+
+    public static string TakeTextElements(string value, int count)
+    {
+        if (string.IsNullOrEmpty(value) || count <= 0)
+        {
+            return string.Empty;
+        }
+
+        var enumerator = StringInfo.GetTextElementEnumerator(value);
+        var builder = new StringBuilder();
+        var taken = 0;
+        while (taken < count && enumerator.MoveNext())
+        {
+            builder.Append((string)enumerator.Current);
+            taken++;
+        }
+
+        return builder.ToString();
+    }
+
+    public static int CountTextElements(string value) =>
+        string.IsNullOrEmpty(value) ? 0 : new StringInfo(value).LengthInTextElements;
+
+    private static bool IsLegalXmlChar(char ch) =>
+        ch == 0x9 ||
+        ch == 0xA ||
+        ch == 0xD ||
+        (ch >= 0x20 && ch <= 0xD7FF) ||
+        (ch >= 0xE000 && ch <= 0xFFFD);
+}
+
+static class MarkdownContentStripper
+{
+    public static string StripNonLinkRegions(string content)
+    {
+        if (string.IsNullOrEmpty(content))
+        {
+            return content;
+        }
+
+        var result = new StringBuilder(content.Length);
+        var i = 0;
+        var atLineStart = true;
+        char fenceChar = '\0';
+        var fenceLength = 0;
+
+        while (i < content.Length)
+        {
+            if (fenceChar != '\0')
+            {
+                if (atLineStart && TryMatchClosingFence(content, i, fenceChar, fenceLength, out var lineEnd))
+                {
+                    fenceChar = '\0';
+                    fenceLength = 0;
+                    i = AppendNewlineIfPresent(content, lineEnd, result);
+                    atLineStart = true;
+                    continue;
+                }
+
+                if (content[i] == '\n')
+                {
+                    result.Append('\n');
+                    atLineStart = true;
+                }
+                else if (content[i] == '\r')
+                {
+                    result.Append('\r');
+                    atLineStart = i + 1 >= content.Length || content[i + 1] != '\n';
+                }
+                else
+                {
+                    result.Append(' ');
+                    atLineStart = false;
+                }
+
+                i++;
+                continue;
+            }
+
+            if (atLineStart && TryMatchOpeningFence(content, i, out var matchedChar, out var matchedLength, out var openLineEnd))
+            {
+                fenceChar = matchedChar;
+                fenceLength = matchedLength;
+                i = AppendNewlineIfPresent(content, openLineEnd, result);
+                atLineStart = true;
+                continue;
+            }
+
+            if (StartsWithAt(content, i, "<!--"))
+            {
+                var close = content.IndexOf("-->", i + 4, StringComparison.Ordinal);
+                var end = close >= 0 ? close + 3 : content.Length;
+                AppendPreservingNewlines(content, i, end, result);
+                i = end;
+                atLineStart = i > 0 && (content[i - 1] == '\n' || content[i - 1] == '\r');
+                continue;
+            }
+
+            if (StartsWithAt(content, i, "%%"))
+            {
+                var close = content.IndexOf("%%", i + 2, StringComparison.Ordinal);
+                var end = close >= 0 ? close + 2 : content.Length;
+                AppendPreservingNewlines(content, i, end, result);
+                i = end;
+                atLineStart = i > 0 && (content[i - 1] == '\n' || content[i - 1] == '\r');
+                continue;
+            }
+
+            if (content[i] == '`')
+            {
+                var tickStart = i;
+                while (i < content.Length && content[i] == '`')
+                {
+                    i++;
+                }
+
+                var tickCount = i - tickStart;
+                var closeIndex = FindMatchingBacktickRun(content, i, tickCount);
+                if (closeIndex >= 0)
+                {
+                    var end = closeIndex + tickCount;
+                    AppendPreservingNewlines(content, tickStart, end, result);
+                    i = end;
+                    atLineStart = false;
+                    continue;
+                }
+
+                result.Append('`', tickCount);
+                atLineStart = false;
+                continue;
+            }
+
+            var ch = content[i];
+            result.Append(ch);
+            if (ch == '\n')
+            {
+                atLineStart = true;
+            }
+            else if (ch == '\r')
+            {
+                atLineStart = i + 1 >= content.Length || content[i + 1] != '\n';
+            }
+            else
+            {
+                atLineStart = false;
+            }
+
+            i++;
+        }
+
+        return result.ToString();
+    }
+
+    private static bool TryMatchOpeningFence(string content, int start, out char fenceChar, out int fenceLength, out int lineEnd)
+    {
+        fenceChar = '\0';
+        fenceLength = 0;
+        lineEnd = start;
+
+        var pos = SkipUpToThreeSpaces(content, start);
+        if (pos >= content.Length || (content[pos] != '`' && content[pos] != '~'))
+        {
+            return false;
+        }
+
+        var ch = content[pos];
+        var runStart = pos;
+        while (pos < content.Length && content[pos] == ch)
+        {
+            pos++;
+        }
+
+        var runLen = pos - runStart;
+        if (runLen < 3)
+        {
+            return false;
+        }
+
+        // CommonMark: backtick fence info strings may not contain backticks.
+        var endOfLine = FindLineEnd(content, pos);
+        if (ch == '`' && content.IndexOf('`', pos, endOfLine - pos) >= 0)
+        {
+            return false;
+        }
+
+        fenceChar = ch;
+        fenceLength = runLen;
+        lineEnd = endOfLine;
+        return true;
+    }
+
+    private static bool TryMatchClosingFence(string content, int start, char fenceChar, int minLength, out int lineEnd)
+    {
+        lineEnd = start;
+        var pos = SkipUpToThreeSpaces(content, start);
+        var runStart = pos;
+        while (pos < content.Length && content[pos] == fenceChar)
+        {
+            pos++;
+        }
+
+        if (pos - runStart < minLength)
+        {
+            return false;
+        }
+
+        var endOfLine = FindLineEnd(content, pos);
+        for (var j = pos; j < endOfLine; j++)
+        {
+            if (content[j] != ' ' && content[j] != '\t')
+            {
+                return false;
+            }
+        }
+
+        lineEnd = endOfLine;
+        return true;
+    }
+
+    private static int SkipUpToThreeSpaces(string content, int start)
+    {
+        var pos = start;
+        var spaces = 0;
+        while (pos < content.Length && content[pos] == ' ' && spaces < 3)
+        {
+            pos++;
+            spaces++;
+        }
+
+        return pos;
+    }
+
+    private static int FindLineEnd(string content, int start)
+    {
+        var pos = start;
+        while (pos < content.Length && content[pos] != '\r' && content[pos] != '\n')
+        {
+            pos++;
+        }
+
+        return pos;
+    }
+
+    private static int AppendNewlineIfPresent(string content, int lineEnd, StringBuilder result)
+    {
+        if (lineEnd < content.Length && content[lineEnd] == '\r')
+        {
+            result.Append('\r');
+            lineEnd++;
+        }
+
+        if (lineEnd < content.Length && content[lineEnd] == '\n')
+        {
+            result.Append('\n');
+            lineEnd++;
+        }
+
+        return lineEnd;
+    }
+
+    private static int FindMatchingBacktickRun(string content, int start, int targetCount)
+    {
+        var i = start;
+        while (i < content.Length)
+        {
+            if (content[i] == '`')
+            {
+                var runStart = i;
+                while (i < content.Length && content[i] == '`')
+                {
+                    i++;
+                }
+
+                if (i - runStart == targetCount)
+                {
+                    return runStart;
+                }
+
+                continue;
+            }
+
+            i++;
+        }
+
+        return -1;
+    }
+
+    private static void AppendPreservingNewlines(string content, int start, int end, StringBuilder result)
+    {
+        for (var i = start; i < end; i++)
+        {
+            var ch = content[i];
+            result.Append(ch == '\r' || ch == '\n' ? ch : ' ');
+        }
+    }
+
+    private static bool StartsWithAt(string content, int index, string value)
+    {
+        if (index + value.Length > content.Length)
+        {
+            return false;
+        }
+
+        return string.CompareOrdinal(content, index, value, 0, value.Length) == 0;
+    }
 }
 
 enum GraphFamily

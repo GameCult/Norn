@@ -61,7 +61,7 @@ static class RichSvgRenderer
                     RawX: center.X,
                     RawY: center.Y);
             })
-            .OrderBy(node => node.Depth)
+            .OrderBy(node => node.Depth < 0 ? int.MaxValue : node.Depth)
             .ThenBy(node => node.Id, StringComparer.OrdinalIgnoreCase)
             .ToArray();
     }
@@ -400,12 +400,13 @@ static class RichSvgRenderer
 
         if (parts.Length == 1)
         {
-            return parts[0].Length >= 2
-                ? parts[0][..2].ToUpperInvariant()
-                : parts[0].ToUpperInvariant();
+            var token = TextSafety.TakeTextElements(parts[0], 2);
+            return token.ToUpperInvariant();
         }
 
-        return $"{char.ToUpperInvariant(parts[0][0])}{char.ToUpperInvariant(parts[1][0])}";
+        var first = TextSafety.TakeTextElements(parts[0], 1).ToUpperInvariant();
+        var second = TextSafety.TakeTextElements(parts[1], 1).ToUpperInvariant();
+        return $"{first}{second}";
     }
 
     private static IReadOnlyList<string> WrapLabel(string title, int maxChars, int maxLines)
@@ -454,9 +455,9 @@ static class RichSvgRenderer
         if (lines.Count == maxLines && tokens.Length > 0)
         {
             var lastLine = lines[^1];
-            if (lastLine.Length > maxChars - 3)
+            if (TextSafety.CountTextElements(lastLine) > maxChars - 3)
             {
-                lines[^1] = $"{lastLine[..Math.Max(1, maxChars - 3)]}...";
+                lines[^1] = TextSafety.TruncateWithEllipsis(lastLine, maxChars);
             }
         }
 
@@ -498,7 +499,7 @@ static class RichSvgRenderer
         return $"{prefix}-{text.Trim('-')}";
     }
 
-    private static string Escape(string value) => WebUtility.HtmlEncode(value);
+    private static string Escape(string value) => WebUtility.HtmlEncode(TextSafety.StripIllegalXmlChars(value));
 
     private static string Fmt(double value) => value.ToString("0.##", CultureInfo.InvariantCulture);
 
@@ -612,6 +613,11 @@ static class RichSvgRenderer
     {
         public static CanvasLayout Create(IReadOnlyList<ProjectedNode> nodes)
         {
+            if (nodes.Count == 0)
+            {
+                return new CanvasLayout(1280, 860, 0, 0);
+            }
+
             const double padding = 52;
             const double headerHeight = 94;
             const double footerHeight = 36;
@@ -677,6 +683,23 @@ static class RichSvgRenderer
 
         public static Projection Create(LayoutReport report, IReadOnlyList<RawNode> rawNodes)
         {
+            if (rawNodes.Count == 0)
+            {
+                return new Projection(
+                    ProjectionKind.Cartesian,
+                    rawMinX: 0,
+                    rawMaxX: 1,
+                    rawMinY: 0,
+                    rawMaxY: 1,
+                    arcStartRadians: 0,
+                    arcEndRadians: 0,
+                    arcInnerRadius: 0,
+                    arcOuterRadius: 0,
+                    cartesianWidth: 320,
+                    cartesianHeight: 260,
+                    cartesianHorizontalScale: 1);
+            }
+
             var rawMinX = rawNodes.Min(node => node.RawX);
             var rawMaxX = rawNodes.Max(node => node.RawX);
             var rawMinY = rawNodes.Min(node => node.RawY);

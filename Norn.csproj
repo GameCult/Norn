@@ -12,6 +12,7 @@
     <Description>Generate Obsidian note layouts with MSAGL and expose the generator as an MCP tool.</Description>
     <PackageTags>obsidian;graph;msagl;mcp</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests\**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>
@@ -22,6 +23,10 @@
 
   <ItemGroup>
     <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Norn.Tests" />
   </ItemGroup>
 
 </Project>

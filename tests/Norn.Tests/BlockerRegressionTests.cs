@@ -1027,4 +1027,69 @@ public sealed class BlockerRegressionTests : IDisposable
         await Assert.ThrowsAsync<McpException>(() =>
             NornMcpTools.GenerateObsidianGraphLayout(unsafePath));
     }
+
+    [Fact]
+    public void ResolveRealPathCore_ExpandsSymlinkBeforeCollapsingDotDot()
+    {
+        var root = Path.GetPathRoot(Environment.CurrentDirectory)!;
+        var allowed = Path.Combine(root, "allowed");
+        var vault = Path.Combine(allowed, "vault");
+        var outside = Path.Combine(root, "outside");
+        var outsideDeep = Path.Combine(outside, "deep");
+        var outsideSub = Path.Combine(outside, "sub");
+        var link1 = Path.Combine(vault, "link1");
+        var link2 = Path.Combine(vault, "link2");
+
+        var links = new Dictionary<string, string>(PathBoundary.PathComparer)
+        {
+            [link1] = Path.Combine("link2", "..", "sub"),
+            [link2] = outsideDeep,
+        };
+        var existing = new HashSet<string>(PathBoundary.PathComparer)
+        {
+            allowed,
+            vault,
+            outside,
+            outsideDeep,
+            outsideSub,
+        };
+
+        var resolved = PathBoundary.ResolveRealPathCore(
+            Path.Combine(link1, "new_out"),
+            path =>
+            {
+                if (links.TryGetValue(path, out var target))
+                {
+                    return new PathBoundary.LinkProbeResult(Exists: true, LinkTarget: target);
+                }
+
+                return new PathBoundary.LinkProbeResult(Exists: existing.Contains(path), LinkTarget: null);
+            });
+
+        Assert.Equal(Path.Combine(outsideSub, "new_out"), resolved);
+        Assert.False(PathBoundary.IsWithinDirectory(resolved, allowed));
+    }
+
+    [Fact]
+    public async Task GenerateAsync_EnforcesAllowedRootBeforeCreateDirectory()
+    {
+        var allowed = CreateSubDir("r2-s2-allowed", "allowed");
+        var vault = CreateSubDir("r2-s2-allowed", "allowed", "vault");
+        var outside = CreateSubDir("r2-s2-allowed", "outside");
+        WriteNote(vault, "Root.md", "hello");
+
+        var escapingOutput = Path.Combine(outside, "should-not-be-created");
+        var request = new GraphGenerationRequest(
+            vault,
+            escapingOutput,
+            EntryNote: null,
+            LayoutMode.Sugiyama,
+            RendererMode.Msagl,
+            IncludeUnreachable: false,
+            AllowedRoot: allowed);
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            GraphGenerator.GenerateAsync(request, CancellationToken.None));
+        Assert.False(Directory.Exists(escapingOutput));
+    }
 }

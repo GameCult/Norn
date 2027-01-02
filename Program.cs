@@ -1,7 +1,9 @@
 using System.ComponentModel;
 using System.Globalization;
+using System.Security;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -23,55 +25,65 @@ return exitCode;
 
 static class McpServerMode
 {
-    public static bool IsRequested(string[] args) =>
-        args.Any(arg => string.Equals(arg, "--mcp", StringComparison.OrdinalIgnoreCase));
+    private static readonly HashSet<string> ValueTakingCliOptions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "--vault-root",
+        "--output-dir",
+        "--entry-note",
+        "--layout",
+        "--renderer",
+        "--allowed-root",
+    };
+
+    public static bool IsRequested(string[] args)
+    {
+        var sawMcp = false;
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (string.Equals(arg, "--help", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(arg, "-h", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (ValueTakingCliOptions.Contains(arg))
+            {
+                i++;
+                continue;
+            }
+
+            if (string.Equals(arg, "--mcp", StringComparison.OrdinalIgnoreCase))
+            {
+                sawMcp = true;
+            }
+        }
+
+        return sawMcp;
+    }
 
     public static async Task<int> RunAsync(string[] args)
     {
-        string? allowedRoot = null;
-        var filteredList = new List<string>();
-        for (var i = 0; i < args.Length; i++)
+        McpOptions options;
+        try
         {
-            if (string.Equals(args[i], "--mcp", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            if (string.Equals(args[i], "--allowed-root", StringComparison.OrdinalIgnoreCase))
-            {
-                if (i + 1 >= args.Length)
-                {
-                    Console.Error.WriteLine("Missing value for '--allowed-root'.");
-                    return 1;
-                }
-
-                allowedRoot = args[++i];
-                continue;
-            }
-
-            filteredList.Add(args[i]);
+            options = McpOptions.Parse(args);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return 1;
         }
 
-        if (!string.IsNullOrWhiteSpace(allowedRoot))
+        if (options.ShowHelp)
         {
-            try
-            {
-                McpServerPolicy.AllowedRoot = PathBoundary.NormalizeAllowedRoot(allowedRoot);
-            }
-            catch (ArgumentException ex)
-            {
-                Console.Error.WriteLine(ex.Message);
-                return 1;
-            }
-        }
-        else
-        {
-            McpServerPolicy.AllowedRoot = null;
+            ProgramEntry.PrintUsage();
+            return 0;
         }
 
-        var filteredArgs = filteredList.ToArray();
+        McpServerPolicy.AllowedRoot = options.AllowedRoot;
 
-        var builder = Host.CreateApplicationBuilder(filteredArgs);
+        var builder = Host.CreateApplicationBuilder(Array.Empty<string>());
         builder.Logging.ClearProviders();
         builder.Logging.AddConsole(consoleLogOptions =>
         {
@@ -85,6 +97,106 @@ static class McpServerMode
 
         await builder.Build().RunAsync();
         return 0;
+    }
+}
+
+sealed record McpOptions(string? AllowedRoot, bool ShowHelp)
+{
+    private const string AllowedRootOption = "--allowed-root";
+    private const string AllowedRootPrefix = "--allowed-root=";
+
+    public static McpOptions Parse(string[] args, Func<string, string?>? getEnvironmentVariable = null)
+    {
+        getEnvironmentVariable ??= Environment.GetEnvironmentVariable;
+
+        string? cliAllowedRoot = null;
+        var sawAllowedRoot = false;
+        var showHelp = false;
+
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (string.Equals(arg, "--mcp", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (string.Equals(arg, "--help", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(arg, "-h", StringComparison.OrdinalIgnoreCase))
+            {
+                showHelp = true;
+                continue;
+            }
+
+            if (string.Equals(arg, AllowedRootOption, StringComparison.OrdinalIgnoreCase))
+            {
+                if (sawAllowedRoot)
+                {
+                    throw new ArgumentException("Duplicate '--allowed-root' argument.");
+                }
+
+                if (i + 1 >= args.Length)
+                {
+                    throw new ArgumentException("Missing value for '--allowed-root'.");
+                }
+
+                cliAllowedRoot = ValidateRawAllowedRootValue(args[++i]);
+                sawAllowedRoot = true;
+                continue;
+            }
+
+            if (arg.StartsWith(AllowedRootPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                if (sawAllowedRoot)
+                {
+                    throw new ArgumentException("Duplicate '--allowed-root' argument.");
+                }
+
+                cliAllowedRoot = ValidateRawAllowedRootValue(arg[AllowedRootPrefix.Length..]);
+                sawAllowedRoot = true;
+                continue;
+            }
+
+            throw new ArgumentException($"Unknown argument '{arg}' in MCP mode.");
+        }
+
+        if (showHelp)
+        {
+            return new McpOptions(null, ShowHelp: true);
+        }
+
+        if (sawAllowedRoot)
+        {
+            return new McpOptions(PathBoundary.NormalizeAllowedRoot(cliAllowedRoot!), ShowHelp: false);
+        }
+
+        var envAllowedRoot = getEnvironmentVariable("NORN_ALLOWED_ROOT");
+        if (envAllowedRoot is not null)
+        {
+            if (string.IsNullOrWhiteSpace(envAllowedRoot))
+            {
+                throw new ArgumentException("NORN_ALLOWED_ROOT must not be empty or whitespace when set.");
+            }
+
+            return new McpOptions(PathBoundary.NormalizeAllowedRoot(envAllowedRoot), ShowHelp: false);
+        }
+
+        return new McpOptions(null, ShowHelp: false);
+    }
+
+    private static string ValidateRawAllowedRootValue(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            throw new ArgumentException("Allowed root must not be empty.");
+        }
+
+        if (raw.StartsWith("-", StringComparison.Ordinal))
+        {
+            throw new ArgumentException($"Invalid value '{raw}' for '--allowed-root': value must be a path, not a flag.");
+        }
+
+        return raw;
     }
 }
 
@@ -136,17 +248,20 @@ static class ProgramEntry
         }
     }
 
-    private static void PrintUsage()
+    internal static void PrintUsage()
     {
         Console.WriteLine("""
 Usage:
   norn --vault-root <path> [--output-dir <path>] [--entry-note <name>] [--layout sugiyama|mds] [--renderer msagl|rich] [--include-unreachable]
-  norn --mcp [--allowed-root <path>]
+  norn --mcp [--allowed-root <path> | --allowed-root=<path>]
 
 Examples:
-  norn --vault-root "E:\Projects\Aetheria-Economy\Aetheria\Source Tree Map" --entry-note "Source Tree Map"
-  norn --vault-root "E:\Projects\Aetheria-Economy\Aetheria\Source Tree Map" --entry-note "Source Tree Map" --layout mds --renderer rich --output-dir ".\out\mds"
-  norn --mcp
+  norn --vault-root "<path-to-vault>" --entry-note "Source Tree Map"
+  norn --vault-root "<path-to-vault>" --entry-note "Source Tree Map" --layout mds --renderer rich --output-dir ".\out\mds"
+  norn --mcp --allowed-root "<path-to-allowed-root>"
+
+Environment:
+  NORN_ALLOWED_ROOT   Optional confinement root for MCP mode (validated at startup; overridden by --allowed-root)
 
 Outputs:
   manifest.json       overall run summary plus partition outputs
@@ -178,6 +293,23 @@ sealed record CliOptions(GraphGenerationRequest? Request, bool ShowHelp)
         var rendererMode = RendererMode.Msagl;
         var includeUnreachable = false;
         var showHelp = false;
+
+        // Detect --help / -h up front while skipping option values so `--mcp --help` and
+        // `--help --mcp` print usage cleanly instead of failing on `--mcp`.
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (string.Equals(arg, "--help", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(arg, "-h", StringComparison.OrdinalIgnoreCase))
+            {
+                return new CliOptions(null, true);
+            }
+
+            if (arg is "--vault-root" or "--output-dir" or "--entry-note" or "--layout" or "--renderer" or "--allowed-root")
+            {
+                i++;
+            }
+        }
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -265,21 +397,9 @@ sealed record GraphGenerationRequest(
             throw new ArgumentException("Missing required vault root.");
         }
 
-        if (vaultRoot.Contains('\0'))
-        {
-            throw new ArgumentException("Vault root must not contain NUL characters.");
-        }
-
-        if (PathBoundary.IsUncOrDevicePath(vaultRoot))
-        {
-            throw new ArgumentException($"UNC and device paths are not allowed for vault root: {vaultRoot}");
-        }
-
+        PathBoundary.ValidatePathInput(vaultRoot, "vault root");
         var normalizedVaultRoot = Path.GetFullPath(vaultRoot);
-        if (PathBoundary.IsUncOrDevicePath(normalizedVaultRoot))
-        {
-            throw new ArgumentException($"UNC and device paths are not allowed for vault root: {normalizedVaultRoot}");
-        }
+        PathBoundary.ValidatePathInput(normalizedVaultRoot, "vault root");
 
         if (!Directory.Exists(normalizedVaultRoot))
         {
@@ -288,45 +408,24 @@ sealed record GraphGenerationRequest(
 
         if (!string.IsNullOrWhiteSpace(outputDirectory))
         {
-            if (outputDirectory.Contains('\0'))
-            {
-                throw new ArgumentException("Output directory must not contain NUL characters.");
-            }
-
-            if (PathBoundary.IsUncOrDevicePath(outputDirectory))
-            {
-                throw new ArgumentException($"UNC and device paths are not allowed for output directory: {outputDirectory}");
-            }
+            PathBoundary.ValidatePathInput(outputDirectory, "output directory");
         }
 
         var normalizedOutput = string.IsNullOrWhiteSpace(outputDirectory)
             ? Path.Combine(Environment.CurrentDirectory, "out")
             : Path.GetFullPath(outputDirectory);
 
-        if (PathBoundary.IsUncOrDevicePath(normalizedOutput))
-        {
-            throw new ArgumentException($"UNC and device paths are not allowed for output directory: {normalizedOutput}");
-        }
+        PathBoundary.ValidatePathInput(normalizedOutput, "output directory");
 
         if (!string.IsNullOrWhiteSpace(allowedRoot))
         {
-            var normalizedAllowedRoot = PathBoundary.ResolveRealPath(PathBoundary.NormalizeAllowedRoot(allowedRoot));
-            if (PathBoundary.IsUncOrDevicePath(normalizedAllowedRoot))
-            {
-                throw new ArgumentException($"UNC and device paths are not allowed for allowed root: {normalizedAllowedRoot}");
-            }
+            var normalizedAllowedRoot = PathBoundary.NormalizeAllowedRoot(allowedRoot);
 
             var realVaultRoot = PathBoundary.ResolveRealPath(normalizedVaultRoot);
-            if (PathBoundary.IsUncOrDevicePath(realVaultRoot))
-            {
-                throw new ArgumentException($"UNC and device paths are not allowed for vault root: {realVaultRoot}");
-            }
+            PathBoundary.ValidatePathInput(realVaultRoot, "vault root");
 
             var realOutput = PathBoundary.ResolveRealPath(normalizedOutput);
-            if (PathBoundary.IsUncOrDevicePath(realOutput))
-            {
-                throw new ArgumentException($"UNC and device paths are not allowed for output directory: {realOutput}");
-            }
+            PathBoundary.ValidatePathInput(realOutput, "output directory");
 
             if (!PathBoundary.IsWithinDirectory(realVaultRoot, normalizedAllowedRoot))
             {
@@ -566,13 +665,23 @@ static class McpServerPolicy
 
     public static string? GetEffectiveAllowedRoot()
     {
-        if (!string.IsNullOrWhiteSpace(AllowedRoot))
+        if (AllowedRoot is not null)
         {
-            return AllowedRoot;
+            return PathBoundary.NormalizeAllowedRoot(AllowedRoot);
         }
 
         var env = Environment.GetEnvironmentVariable("NORN_ALLOWED_ROOT");
-        return string.IsNullOrWhiteSpace(env) ? null : env;
+        if (env is null)
+        {
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(env))
+        {
+            throw new ArgumentException("NORN_ALLOWED_ROOT must not be empty or whitespace when set.");
+        }
+
+        return PathBoundary.NormalizeAllowedRoot(env);
     }
 }
 
@@ -584,7 +693,7 @@ sealed class NornMcpTools
         Title = "Generate Obsidian Graph Layout",
         UseStructuredContent = true,
         Destructive = true,
-        Idempotent = true,
+        Idempotent = false,
         OpenWorld = false,
         ReadOnly = false)]
     [Description("Scan an Obsidian vault subtree, resolve note links, split the note set into source-tree and control-flow graph families, run MSAGL layout for each partition, and write manifest.json, partition SVG/JSON files, cross-links.json, and warnings.txt.")]
@@ -610,7 +719,7 @@ sealed class NornMcpTools
 
             return await GraphGenerator.GenerateAsync(request, cancellationToken);
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException or NotSupportedException or SecurityException)
         {
             throw new McpException(ex.Message);
         }
@@ -643,13 +752,13 @@ sealed class VaultGraphModel
     public required IReadOnlyList<EdgeRecord> CrossFamilyEdges { get; init; }
     public required IReadOnlyList<string> Warnings { get; init; }
 
-    private static readonly HashSet<string> SkippedDirectories = new(StringComparer.OrdinalIgnoreCase)
-    {
+    private static readonly string[] SkippedDirectoryNames =
+    [
         ".git",
         ".obsidian",
         ".trash",
         "node_modules",
-    };
+    ];
 
     public static VaultGraphModel Load(string vaultRoot, string? entryNote, bool includeUnreachable)
     {
@@ -783,13 +892,20 @@ sealed class VaultGraphModel
         };
     }
 
-    internal static IReadOnlyList<string> EnumerateMarkdownFiles(string vaultRoot, List<string> warnings)
+    internal static IReadOnlyList<string> EnumerateMarkdownFiles(
+        string vaultRoot,
+        List<string> warnings,
+        StringComparer? pathComparer = null)
     {
-        var canonicalVaultRoot = PathBoundary.ResolveRealPath(Path.GetFullPath(vaultRoot));
+        var comparer = pathComparer ?? PathBoundary.PathComparer;
+        var skippedDirs = new HashSet<string>(SkippedDirectoryNames, comparer);
+        var fullVaultRoot = Path.GetFullPath(vaultRoot);
+        var canonicalVaultRoot = PathBoundary.ResolveRealPath(fullVaultRoot);
         var results = new List<string>();
-        var visitedDirs = new HashSet<string>(PathBoundary.PathComparer) { canonicalVaultRoot };
-        var stack = new Stack<string>();
-        stack.Push(Path.GetFullPath(vaultRoot));
+        var visitedDirs = new HashSet<string>(comparer) { canonicalVaultRoot };
+        var visitedFiles = new HashSet<string>(comparer);
+        var queue = new Queue<string>();
+        queue.Enqueue(canonicalVaultRoot);
 
         var enumOptions = new EnumerationOptions
         {
@@ -799,13 +915,18 @@ sealed class VaultGraphModel
             MatchCasing = MatchCasing.CaseInsensitive,
         };
 
-        while (stack.Count > 0)
+        while (queue.Count > 0)
         {
-            var currentDir = stack.Pop();
-            IEnumerable<FileSystemInfo> entries;
+            var currentDir = queue.Dequeue();
+            FileSystemInfo[] entries;
             try
             {
-                entries = new DirectoryInfo(currentDir).EnumerateFileSystemInfos("*", enumOptions).ToArray();
+                entries = new DirectoryInfo(currentDir)
+                    .EnumerateFileSystemInfos("*", enumOptions)
+                    .OrderBy(entry => entry.Attributes.HasFlag(FileAttributes.ReparsePoint) ? 1 : 0)
+                    .ThenBy(entry => entry.Name, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(entry => entry.Name, StringComparer.Ordinal)
+                    .ToArray();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -819,40 +940,59 @@ sealed class VaultGraphModel
                 {
                     if (entry is DirectoryInfo dir)
                     {
-                        if (SkippedDirectories.Contains(dir.Name))
+                        if (skippedDirs.Contains(dir.Name))
                         {
                             continue;
                         }
 
-                        string realDirPath;
-                        if (dir.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                        var isReparse = dir.Attributes.HasFlag(FileAttributes.ReparsePoint) || dir.LinkTarget is not null;
+                        if (isReparse && dir.LinkTarget is not null)
                         {
-                            var target = dir.ResolveLinkTarget(returnFinalTarget: true);
-                            if (target is null || !Directory.Exists(target.FullName))
+                            var strippedTarget = PathBoundary.StripLocalNtPrefix(dir.LinkTarget);
+                            if (PathBoundary.IsUncOrDevicePath(strippedTarget))
                             {
-                                warnings.Add($"Skipped dangling directory link '{dir.FullName}'.");
-                                continue;
-                            }
-
-                            realDirPath = Path.GetFullPath(target.FullName);
-                            if (!PathBoundary.IsWithinDirectory(realDirPath, canonicalVaultRoot))
-                            {
-                                warnings.Add($"Skipped directory link escaping vault root: '{dir.FullName}' -> '{realDirPath}'.");
+                                warnings.Add($"Skipped directory link pointing to disallowed UNC or device path: '{dir.FullName}'.");
                                 continue;
                             }
                         }
-                        else
+
+                        string realDirPath;
+                        try
                         {
-                            realDirPath = Path.GetFullPath(dir.FullName);
+                            realDirPath = PathBoundary.ResolveRealPath(dir.FullName);
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+                        {
+                            warnings.Add($"Skipped unresolved or dangling directory link '{dir.FullName}': {ex.Message}");
+                            continue;
+                        }
+
+                        if (PathBoundary.IsUncOrDevicePath(realDirPath) ||
+                            !PathBoundary.IsWithinDirectory(realDirPath, canonicalVaultRoot))
+                        {
+                            warnings.Add($"Skipped directory link escaping vault root: '{dir.FullName}' -> '{realDirPath}'.");
+                            continue;
+                        }
+
+                        if (HasSkippedDirectorySegment(canonicalVaultRoot, realDirPath, skippedDirs))
+                        {
+                            warnings.Add($"Skipped directory link targeting ignored directory: '{dir.FullName}' -> '{realDirPath}'.");
+                            continue;
+                        }
+
+                        if (!Directory.Exists(realDirPath))
+                        {
+                            warnings.Add($"Skipped dangling directory link '{dir.FullName}'.");
+                            continue;
                         }
 
                         if (!visitedDirs.Add(realDirPath))
                         {
-                            warnings.Add($"Skipped directory cycle: '{dir.FullName}' -> '{realDirPath}'.");
+                            warnings.Add($"Skipped directory cycle or duplicate target: '{dir.FullName}' -> '{realDirPath}'.");
                             continue;
                         }
 
-                        stack.Push(dir.FullName);
+                        queue.Enqueue(realDirPath);
                     }
                     else if (entry is FileInfo file)
                     {
@@ -861,24 +1001,62 @@ sealed class VaultGraphModel
                             continue;
                         }
 
-                        if (file.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                        var isReparse = file.Attributes.HasFlag(FileAttributes.ReparsePoint) || file.LinkTarget is not null;
+                        if (isReparse && file.LinkTarget is not null)
                         {
-                            var target = file.ResolveLinkTarget(returnFinalTarget: true);
-                            if (target is null || !File.Exists(target.FullName))
+                            var strippedTarget = PathBoundary.StripLocalNtPrefix(file.LinkTarget);
+                            if (PathBoundary.IsUncOrDevicePath(strippedTarget))
                             {
-                                warnings.Add($"Skipped dangling file link '{file.FullName}'.");
-                                continue;
-                            }
-
-                            var realFilePath = Path.GetFullPath(target.FullName);
-                            if (!PathBoundary.IsWithinDirectory(realFilePath, canonicalVaultRoot))
-                            {
-                                warnings.Add($"Skipped file link escaping vault root: '{file.FullName}' -> '{realFilePath}'.");
+                                warnings.Add($"Skipped file link pointing to disallowed UNC or device path: '{file.FullName}'.");
                                 continue;
                             }
                         }
 
-                        results.Add(file.FullName);
+                        string realFilePath;
+                        try
+                        {
+                            realFilePath = PathBoundary.ResolveRealPath(file.FullName);
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+                        {
+                            warnings.Add($"Skipped unresolved or dangling file link '{file.FullName}': {ex.Message}");
+                            continue;
+                        }
+
+                        if (PathBoundary.IsUncOrDevicePath(realFilePath) ||
+                            !PathBoundary.IsWithinDirectory(realFilePath, canonicalVaultRoot))
+                        {
+                            warnings.Add($"Skipped file link escaping vault root: '{file.FullName}' -> '{realFilePath}'.");
+                            continue;
+                        }
+
+                        var realParent = Path.GetDirectoryName(realFilePath);
+                        if (!string.IsNullOrEmpty(realParent) &&
+                            HasSkippedDirectorySegment(canonicalVaultRoot, realParent, skippedDirs))
+                        {
+                            warnings.Add($"Skipped file link targeting ignored directory: '{file.FullName}' -> '{realFilePath}'.");
+                            continue;
+                        }
+
+                        if (!string.Equals(Path.GetExtension(realFilePath), ".md", StringComparison.OrdinalIgnoreCase))
+                        {
+                            warnings.Add($"Skipped file link with non-markdown target: '{file.FullName}' -> '{realFilePath}'.");
+                            continue;
+                        }
+
+                        if (!File.Exists(realFilePath))
+                        {
+                            warnings.Add($"Skipped dangling file link '{file.FullName}'.");
+                            continue;
+                        }
+
+                        if (!visitedFiles.Add(realFilePath))
+                        {
+                            warnings.Add($"Skipped duplicate file link target: '{file.FullName}' -> '{realFilePath}'.");
+                            continue;
+                        }
+
+                        results.Add(ToVaultRootedPath(fullVaultRoot, canonicalVaultRoot, realFilePath));
                     }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -892,6 +1070,32 @@ sealed class VaultGraphModel
             .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
             .ThenBy(path => path, StringComparer.Ordinal)
             .ToArray();
+    }
+
+    private static bool HasSkippedDirectorySegment(string canonicalVaultRoot, string resolvedDirPath, HashSet<string> skippedDirs)
+    {
+        var relative = Path.GetRelativePath(canonicalVaultRoot, resolvedDirPath);
+        if (relative == "." || string.IsNullOrEmpty(relative))
+        {
+            return false;
+        }
+
+        var segments = relative.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        foreach (var segment in segments)
+        {
+            if (skippedDirs.Contains(segment))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string ToVaultRootedPath(string fullVaultRoot, string canonicalVaultRoot, string canonicalPath)
+    {
+        var relative = Path.GetRelativePath(canonicalVaultRoot, canonicalPath);
+        return relative == "." ? fullVaultRoot : Path.Combine(fullVaultRoot, relative);
     }
 
     private static IEnumerable<string> ExtractTargets(
@@ -991,8 +1195,9 @@ sealed class VaultGraphModel
             return false;
         }
 
-        // Reject Windows drive-qualified paths (both drive-relative like "C:note.md" and rooted like "C:\note.md").
-        if (PathBoundary.HasWindowsDrivePrefix(trimmed))
+        if (PathBoundary.HasWindowsDrivePrefix(trimmed) ||
+            PathBoundary.HasAlternateDataStream(trimmed) ||
+            PathBoundary.ContainsReservedWindowsDeviceName(trimmed))
         {
             return false;
         }
@@ -1766,13 +1971,25 @@ static class LinkPatterns
 
 static class PathBoundary
 {
+    internal const int MaxSymlinkHops = 40;
+
+    internal readonly record struct LinkProbeResult(bool Exists, string? LinkTarget);
+
+    private static readonly HashSet<string> ReservedWindowsDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    };
+
     public static StringComparer PathComparer =>
         OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
 
     public static bool IsUncOrDevicePath(string raw)
     {
         if (raw.StartsWith(@"\\", StringComparison.Ordinal) ||
-            raw.StartsWith("//", StringComparison.Ordinal))
+            raw.StartsWith("//", StringComparison.Ordinal) ||
+            raw.StartsWith(@"\??\", StringComparison.Ordinal))
         {
             return true;
         }
@@ -1789,6 +2006,72 @@ static class PathBoundary
     public static bool HasWindowsDrivePrefix(string raw) =>
         raw.Length >= 2 && char.IsAsciiLetter(raw[0]) && raw[1] == ':';
 
+    public static bool IsWindowsDriveRelativePath(string raw) =>
+        HasWindowsDrivePrefix(raw) &&
+        (raw.Length == 2 || (raw[2] != '\\' && raw[2] != '/'));
+
+    public static bool HasAlternateDataStream(string raw)
+    {
+        var searchStart = HasWindowsDrivePrefix(raw) ? 2 : 0;
+        return raw.IndexOf(':', searchStart) >= 0;
+    }
+
+    public static bool ContainsReservedWindowsDeviceName(string raw)
+    {
+        var segments = raw.Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < segments.Length; i++)
+        {
+            var segment = segments[i];
+            if (i == 0 && segment.Length == 2 && HasWindowsDrivePrefix(segment))
+            {
+                continue;
+            }
+
+            var trimmed = segment.TrimEnd(' ', '.');
+            if (trimmed.Length == 0)
+            {
+                continue;
+            }
+
+            var dotIndex = trimmed.IndexOf('.');
+            var stem = dotIndex >= 0 ? trimmed[..dotIndex] : trimmed;
+            if (ReservedWindowsDeviceNames.Contains(stem))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static void ValidatePathInput(string raw, string label)
+    {
+        if (raw.Contains('\0'))
+        {
+            throw new ArgumentException($"{label} must not contain NUL characters.");
+        }
+
+        if (IsUncOrDevicePath(raw))
+        {
+            throw new ArgumentException($"UNC and device paths are not allowed for {label}: {raw}");
+        }
+
+        if (IsWindowsDriveRelativePath(raw))
+        {
+            throw new ArgumentException($"Drive-relative paths are not allowed for {label}: {raw}");
+        }
+
+        if (HasAlternateDataStream(raw))
+        {
+            throw new ArgumentException($"Alternate Data Streams are not allowed for {label}: {raw}");
+        }
+
+        if (ContainsReservedWindowsDeviceName(raw))
+        {
+            throw new ArgumentException($"Reserved Windows device names are not allowed for {label}: {raw}");
+        }
+    }
+
     public static string NormalizeAllowedRoot(string allowedRoot)
     {
         if (string.IsNullOrWhiteSpace(allowedRoot))
@@ -1796,70 +2079,169 @@ static class PathBoundary
             throw new ArgumentException("Allowed root must not be empty.");
         }
 
-        if (allowedRoot.Contains('\0'))
-        {
-            throw new ArgumentException("Allowed root must not contain NUL characters.");
-        }
-
-        if (IsUncOrDevicePath(allowedRoot))
-        {
-            throw new ArgumentException($"UNC and device paths are not allowed for allowed root: {allowedRoot}");
-        }
+        ValidatePathInput(allowedRoot, "allowed root");
 
         var full = Path.GetFullPath(allowedRoot);
-        if (IsUncOrDevicePath(full))
+        ValidatePathInput(full, "allowed root");
+
+        var real = ResolveRealPath(full);
+        ValidatePathInput(real, "allowed root");
+
+        if (!Directory.Exists(real))
         {
-            throw new ArgumentException($"UNC and device paths are not allowed for allowed root: {full}");
+            throw new ArgumentException($"Allowed root directory does not exist: {real}");
         }
 
-        return full;
+        return real;
     }
 
-    public static string ResolveRealPath(string fullPath)
+    public static string ResolveRealPath(string fullPath) =>
+        ResolveRealPathCore(fullPath, ProbeFileSystem);
+
+    internal static string ResolveRealPathCore(string fullPath, Func<string, LinkProbeResult> probe)
     {
+        if (string.IsNullOrWhiteSpace(fullPath))
+        {
+            throw new ArgumentException("Path must not be empty.", nameof(fullPath));
+        }
+
+        if (fullPath.Contains('\0'))
+        {
+            throw new ArgumentException("Path must not contain NUL characters.", nameof(fullPath));
+        }
+
+        if (IsUncOrDevicePath(fullPath))
+        {
+            throw new UnauthorizedAccessException($"UNC and device paths are not allowed: {fullPath}");
+        }
+
         var normalized = Path.GetFullPath(fullPath);
+        if (IsUncOrDevicePath(normalized))
+        {
+            throw new UnauthorizedAccessException($"UNC and device paths are not allowed: {normalized}");
+        }
+
         var root = Path.GetPathRoot(normalized);
         if (string.IsNullOrEmpty(root))
         {
             return normalized;
         }
 
-        var remainder = normalized[root.Length..];
-        var segments = remainder.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        var pending = new Queue<string>();
+        EnqueueSegments(pending, normalized[root.Length..]);
 
         var current = root;
-        for (var i = 0; i < segments.Length; i++)
+        var hops = 0;
+        var mustExistRemaining = 0;
+
+        while (pending.Count > 0)
         {
-            var candidate = Path.Combine(current, segments[i]);
-            if (!Directory.Exists(candidate) && !File.Exists(candidate))
+            var segment = pending.Dequeue();
+            var segmentMustExist = mustExistRemaining > 0;
+            if (mustExistRemaining > 0)
             {
-                for (var j = i; j < segments.Length; j++)
+                mustExistRemaining--;
+            }
+
+            if (segment == ".")
+            {
+                continue;
+            }
+
+            if (segment == "..")
+            {
+                var trimmed = TrimTrailingSeparators(current);
+                var parent = Path.GetDirectoryName(trimmed);
+                current = string.IsNullOrEmpty(parent) ? (Path.GetPathRoot(current) ?? current) : parent;
+                continue;
+            }
+
+            var candidate = Path.Combine(current, segment);
+            var probeResult = probe(candidate);
+
+            if (probeResult.LinkTarget is not null)
+            {
+                hops++;
+                if (hops > MaxSymlinkHops)
                 {
-                    current = Path.Combine(current, segments[j]);
+                    throw new IOException($"Symlink resolution exceeded maximum hop limit ({MaxSymlinkHops}) at '{candidate}'.");
+                }
+
+                var targetText = StripLocalNtPrefix(probeResult.LinkTarget);
+                if (targetText.Contains('\0'))
+                {
+                    throw new UnauthorizedAccessException($"Symlink '{candidate}' target contains NUL character.");
+                }
+
+                if (IsUncOrDevicePath(targetText))
+                {
+                    throw new UnauthorizedAccessException($"Symlink '{candidate}' points to disallowed UNC or device path '{probeResult.LinkTarget}'.");
+                }
+
+                if (IsWindowsDriveRelativePath(targetText))
+                {
+                    throw new UnauthorizedAccessException($"Symlink '{candidate}' points to disallowed drive-relative path '{probeResult.LinkTarget}'.");
+                }
+
+                string nextFullPath;
+                if (Path.IsPathFullyQualified(targetText))
+                {
+                    nextFullPath = Path.GetFullPath(targetText);
+                }
+                else if (Path.IsPathRooted(targetText))
+                {
+                    var currentRoot = Path.GetPathRoot(current) ?? string.Empty;
+                    nextFullPath = Path.GetFullPath(Path.Combine(currentRoot, targetText.TrimStart('\\', '/')));
+                }
+                else
+                {
+                    nextFullPath = Path.GetFullPath(Path.Combine(current, targetText));
+                }
+
+                if (IsUncOrDevicePath(nextFullPath))
+                {
+                    throw new UnauthorizedAccessException($"Symlink '{candidate}' resolves to disallowed UNC or device path '{nextFullPath}'.");
+                }
+
+                var targetRoot = Path.GetPathRoot(nextFullPath);
+                if (string.IsNullOrEmpty(targetRoot))
+                {
+                    throw new IOException($"Could not determine root for symlink target '{nextFullPath}'.");
+                }
+
+                var targetSegments = SplitSegments(nextFullPath[targetRoot.Length..]);
+                var remaining = pending.ToArray();
+                pending.Clear();
+
+                foreach (var targetSegment in targetSegments)
+                {
+                    pending.Enqueue(targetSegment);
+                }
+
+                foreach (var rem in remaining)
+                {
+                    pending.Enqueue(rem);
+                }
+
+                current = targetRoot;
+                mustExistRemaining = targetSegments.Length + mustExistRemaining;
+                continue;
+            }
+
+            if (!probeResult.Exists)
+            {
+                if (segmentMustExist)
+                {
+                    throw new IOException($"Dangling symlink target does not exist: '{candidate}'.");
+                }
+
+                current = candidate;
+                while (pending.Count > 0)
+                {
+                    current = Path.Combine(current, pending.Dequeue());
                 }
 
                 return Path.GetFullPath(current);
-            }
-
-            try
-            {
-                var attrs = File.GetAttributes(candidate);
-                if (attrs.HasFlag(FileAttributes.ReparsePoint))
-                {
-                    FileSystemInfo info = attrs.HasFlag(FileAttributes.Directory)
-                        ? new DirectoryInfo(candidate)
-                        : new FileInfo(candidate);
-                    var target = info.ResolveLinkTarget(returnFinalTarget: true);
-                    if (target is not null)
-                    {
-                        current = Path.GetFullPath(target.FullName);
-                        continue;
-                    }
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // Keep walking with the lexical candidate if link resolution is denied.
             }
 
             current = candidate;
@@ -1867,6 +2249,85 @@ static class PathBoundary
 
         return Path.GetFullPath(current);
     }
+
+    internal static string StripLocalNtPrefix(string target)
+    {
+        // Windows NTFS junctions can expose local drive targets with a `\??\C:\...` or `\\?\C:\...` prefix.
+        // Only strip the prefix when followed by an explicit local drive root (`X:\`), never for UNC/device targets.
+        if ((target.StartsWith(@"\??\", StringComparison.Ordinal) ||
+             target.StartsWith(@"\\?\", StringComparison.Ordinal)) &&
+            target.Length >= 7 &&
+            char.IsAsciiLetter(target[4]) &&
+            target[5] == ':' &&
+            (target[6] == '\\' || target[6] == '/'))
+        {
+            return target[4..];
+        }
+
+        return target;
+    }
+
+    internal static string TrimTrailingSeparators(string path)
+    {
+        var root = Path.GetPathRoot(path);
+        var trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (string.IsNullOrEmpty(trimmed) || (!string.IsNullOrEmpty(root) && trimmed.Length < root.Length))
+        {
+            return root ?? path;
+        }
+
+        return trimmed;
+    }
+
+    private static LinkProbeResult ProbeFileSystem(string path)
+    {
+        var fileInfo = new FileInfo(path);
+        var fileLinkTarget = fileInfo.LinkTarget;
+        if (fileLinkTarget is not null)
+        {
+            return new LinkProbeResult(Exists: true, LinkTarget: fileLinkTarget);
+        }
+
+        FileAttributes attrs;
+        try
+        {
+            attrs = File.GetAttributes(path);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            var dirLinkTarget = new DirectoryInfo(path).LinkTarget;
+            if (dirLinkTarget is not null)
+            {
+                return new LinkProbeResult(Exists: true, LinkTarget: dirLinkTarget);
+            }
+
+            return new LinkProbeResult(Exists: false, LinkTarget: null);
+        }
+
+        if (attrs.HasFlag(FileAttributes.ReparsePoint))
+        {
+            var reparseTarget = attrs.HasFlag(FileAttributes.Directory)
+                ? new DirectoryInfo(path).LinkTarget
+                : fileInfo.LinkTarget;
+            if (reparseTarget is not null)
+            {
+                return new LinkProbeResult(Exists: true, LinkTarget: reparseTarget);
+            }
+        }
+
+        return new LinkProbeResult(Exists: true, LinkTarget: null);
+    }
+
+    private static void EnqueueSegments(Queue<string> queue, string remainder)
+    {
+        foreach (var segment in SplitSegments(remainder))
+        {
+            queue.Enqueue(segment);
+        }
+    }
+
+    private static string[] SplitSegments(string remainder) =>
+        remainder.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
 
     public static bool IsWithinDirectory(string candidatePath, string rootDirectory)
     {

@@ -310,15 +310,32 @@ sealed record GraphGenerationRequest(
 
         if (!string.IsNullOrWhiteSpace(allowedRoot))
         {
-            var normalizedAllowedRoot = PathBoundary.NormalizeAllowedRoot(allowedRoot);
-            if (!PathBoundary.IsWithinDirectory(normalizedVaultRoot, normalizedAllowedRoot))
+            var normalizedAllowedRoot = PathBoundary.ResolveRealPath(PathBoundary.NormalizeAllowedRoot(allowedRoot));
+            if (PathBoundary.IsUncOrDevicePath(normalizedAllowedRoot))
             {
-                throw new ArgumentException($"Vault root '{normalizedVaultRoot}' is outside allowed root '{normalizedAllowedRoot}'.");
+                throw new ArgumentException($"UNC and device paths are not allowed for allowed root: {normalizedAllowedRoot}");
             }
 
-            if (!PathBoundary.IsWithinDirectory(normalizedOutput, normalizedAllowedRoot))
+            var realVaultRoot = PathBoundary.ResolveRealPath(normalizedVaultRoot);
+            if (PathBoundary.IsUncOrDevicePath(realVaultRoot))
             {
-                throw new ArgumentException($"Output directory '{normalizedOutput}' is outside allowed root '{normalizedAllowedRoot}'.");
+                throw new ArgumentException($"UNC and device paths are not allowed for vault root: {realVaultRoot}");
+            }
+
+            var realOutput = PathBoundary.ResolveRealPath(normalizedOutput);
+            if (PathBoundary.IsUncOrDevicePath(realOutput))
+            {
+                throw new ArgumentException($"UNC and device paths are not allowed for output directory: {realOutput}");
+            }
+
+            if (!PathBoundary.IsWithinDirectory(realVaultRoot, normalizedAllowedRoot))
+            {
+                throw new ArgumentException($"Vault root '{normalizedVaultRoot}' (resolved: '{realVaultRoot}') is outside allowed root '{normalizedAllowedRoot}'.");
+            }
+
+            if (!PathBoundary.IsWithinDirectory(realOutput, normalizedAllowedRoot))
+            {
+                throw new ArgumentException($"Output directory '{normalizedOutput}' (resolved: '{realOutput}') is outside allowed root '{normalizedAllowedRoot}'.");
             }
         }
 
@@ -343,6 +360,7 @@ static class GraphGenerator
         var model = VaultGraphModel.Load(request.VaultRoot, request.EntryNote, request.IncludeUnreachable);
 
         var outputDirectory = Directory.CreateDirectory(request.OutputDirectory);
+        var canonicalOutputDir = PathBoundary.ResolveRealPath(outputDirectory.FullName);
         var manifestPath = Path.Combine(outputDirectory.FullName, "manifest.json");
         var crossLinksPath = Path.Combine(outputDirectory.FullName, "cross-links.json");
         var warningsPath = Path.Combine(outputDirectory.FullName, "warnings.txt");
@@ -357,6 +375,7 @@ static class GraphGenerator
             var richSvgPath = Path.Combine(outputDirectory.FullName, $"{slug}.rich.svg");
             var jsonPath = Path.Combine(outputDirectory.FullName, $"{slug}.json");
 
+            EnsureOutputFileSafe(canonicalOutputDir, msaglSvgPath);
             using (var svgStream = new MemoryStream())
             {
                 var writer = new SvgGraphWriter(svgStream, drawingGraph)
@@ -373,11 +392,13 @@ static class GraphGenerator
             }
 
             var report = LayoutReport.From(partition, model, drawingGraph, request);
+            EnsureOutputFileSafe(canonicalOutputDir, jsonPath);
             await File.WriteAllTextAsync(
                 jsonPath,
                 JsonSerializer.Serialize(report, JsonOptions),
                 cancellationToken);
 
+            EnsureOutputFileSafe(canonicalOutputDir, richSvgPath);
             await File.WriteAllTextAsync(
                 richSvgPath,
                 RichSvgRenderer.Render(report, drawingGraph),
@@ -389,6 +410,7 @@ static class GraphGenerator
                 _ => msaglSvgPath,
             };
 
+            EnsureOutputFileSafe(canonicalOutputDir, svgPath);
             File.Copy(preferredSvgPath, svgPath, overwrite: true);
 
             partitionResults.Add(new GraphPartitionResult
@@ -405,11 +427,13 @@ static class GraphGenerator
             });
         }
 
+        EnsureOutputFileSafe(canonicalOutputDir, crossLinksPath);
         await File.WriteAllTextAsync(
             crossLinksPath,
             JsonSerializer.Serialize(CrossFamilyLinkReport.From(model), JsonOptions),
             cancellationToken);
 
+        EnsureOutputFileSafe(canonicalOutputDir, warningsPath);
         await File.WriteAllLinesAsync(warningsPath, model.Warnings, cancellationToken);
 
         var result = new GraphGenerationResult
@@ -430,12 +454,44 @@ static class GraphGenerator
             Warnings = model.Warnings,
         };
 
+        EnsureOutputFileSafe(canonicalOutputDir, manifestPath);
         await File.WriteAllTextAsync(
             manifestPath,
             JsonSerializer.Serialize(result, JsonOptions),
             cancellationToken);
 
         return result;
+    }
+
+    internal static void EnsureOutputFileSafe(string canonicalOutputDir, string filePath)
+    {
+        var fullFilePath = Path.GetFullPath(filePath);
+        var info = new FileInfo(fullFilePath);
+        if ((int)info.Attributes == -1)
+        {
+            var resolvedMissing = PathBoundary.ResolveRealPath(fullFilePath);
+            if (!PathBoundary.IsWithinDirectory(resolvedMissing, canonicalOutputDir))
+            {
+                throw new UnauthorizedAccessException($"Output file '{filePath}' resolves outside output directory '{canonicalOutputDir}'.");
+            }
+
+            return;
+        }
+
+        if (info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+        {
+            var target = info.ResolveLinkTarget(returnFinalTarget: true);
+            if (target is null)
+            {
+                throw new UnauthorizedAccessException($"Output file '{filePath}' is a dangling symlink or reparse point.");
+            }
+
+            var resolvedTarget = PathBoundary.ResolveRealPath(Path.GetFullPath(target.FullName));
+            if (!PathBoundary.IsWithinDirectory(resolvedTarget, canonicalOutputDir))
+            {
+                throw new UnauthorizedAccessException($"Output file '{filePath}' is a symlink or reparse point escaping output directory '{canonicalOutputDir}'.");
+            }
+        }
     }
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -848,68 +904,62 @@ sealed class VaultGraphModel
         var yielded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var scannableContent = MarkdownContentStripper.StripNonLinkRegions(source.Content);
 
-        MatchCollection wikilinkMatches;
+        Match[] wikilinkMatches;
         try
         {
-            wikilinkMatches = LinkPatterns.Wikilinks.Matches(scannableContent);
+            wikilinkMatches = LinkPatterns.Wikilinks.Matches(scannableContent).Cast<Match>().ToArray();
         }
         catch (RegexMatchTimeoutException)
         {
             warnings.Add($"Wikilink regex timed out in {source.RelativePath}.");
-            wikilinkMatches = null!;
+            wikilinkMatches = [];
         }
 
-        if (wikilinkMatches is not null)
+        foreach (var match in wikilinkMatches)
         {
-            foreach (Match match in wikilinkMatches)
+            var rawTarget = match.Groups[1].Value;
+            if (TryResolveWikilinkTarget(source, rawTarget, byRelativeStem, byBaseName, out var resolved, out var warning) && resolved is not null)
             {
-                var rawTarget = match.Groups[1].Value;
-                if (TryResolveWikilinkTarget(source, rawTarget, byRelativeStem, byBaseName, out var resolved, out var warning) && resolved is not null)
+                if (yielded.Add(resolved.Id))
                 {
-                    if (yielded.Add(resolved.Id))
-                    {
-                        yield return resolved.Id;
-                    }
+                    yield return resolved.Id;
                 }
-                else if (warning is not null)
-                {
-                    warnings.Add(warning);
-                }
+            }
+            else if (warning is not null)
+            {
+                warnings.Add(warning);
             }
         }
 
-        MatchCollection markdownMatches;
+        Match[] markdownMatches;
         try
         {
-            markdownMatches = LinkPatterns.MarkdownLinks.Matches(scannableContent);
+            markdownMatches = LinkPatterns.MarkdownLinks.Matches(scannableContent).Cast<Match>().ToArray();
         }
         catch (RegexMatchTimeoutException)
         {
             warnings.Add($"Markdown link regex timed out in {source.RelativePath}.");
-            markdownMatches = null!;
+            markdownMatches = [];
         }
 
-        if (markdownMatches is not null)
+        foreach (var match in markdownMatches)
         {
-            foreach (Match match in markdownMatches)
+            var rawTarget = match.Groups[1].Value;
+            if (!TryResolveMarkdownLinkStem(source, rawTarget, out var relativeStem))
             {
-                var rawTarget = match.Groups[1].Value;
-                if (!TryResolveMarkdownLinkStem(source, rawTarget, out var relativeStem))
-                {
-                    continue;
-                }
+                continue;
+            }
 
-                if (byRelativeStem.TryGetValue(relativeStem!, out var resolved))
+            if (byRelativeStem.TryGetValue(relativeStem!, out var resolved))
+            {
+                if (yielded.Add(resolved.Id))
                 {
-                    if (yielded.Add(resolved.Id))
-                    {
-                        yield return resolved.Id;
-                    }
+                    yield return resolved.Id;
                 }
-                else
-                {
-                    warnings.Add($"Unresolved markdown link in {source.RelativePath}: {rawTarget}");
-                }
+            }
+            else
+            {
+                warnings.Add($"Unresolved markdown link in {source.RelativePath}: {rawTarget}");
             }
         }
     }
@@ -1767,21 +1817,55 @@ static class PathBoundary
 
     public static string ResolveRealPath(string fullPath)
     {
-        try
+        var normalized = Path.GetFullPath(fullPath);
+        var root = Path.GetPathRoot(normalized);
+        if (string.IsNullOrEmpty(root))
         {
-            var info = new DirectoryInfo(fullPath);
-            var target = info.ResolveLinkTarget(returnFinalTarget: true);
-            if (target is not null)
-            {
-                return Path.GetFullPath(target.FullName);
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Fall back to the normalized full path if link target resolution fails.
+            return normalized;
         }
 
-        return fullPath;
+        var remainder = normalized[root.Length..];
+        var segments = remainder.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+
+        var current = root;
+        for (var i = 0; i < segments.Length; i++)
+        {
+            var candidate = Path.Combine(current, segments[i]);
+            if (!Directory.Exists(candidate) && !File.Exists(candidate))
+            {
+                for (var j = i; j < segments.Length; j++)
+                {
+                    current = Path.Combine(current, segments[j]);
+                }
+
+                return Path.GetFullPath(current);
+            }
+
+            try
+            {
+                var attrs = File.GetAttributes(candidate);
+                if (attrs.HasFlag(FileAttributes.ReparsePoint))
+                {
+                    FileSystemInfo info = attrs.HasFlag(FileAttributes.Directory)
+                        ? new DirectoryInfo(candidate)
+                        : new FileInfo(candidate);
+                    var target = info.ResolveLinkTarget(returnFinalTarget: true);
+                    if (target is not null)
+                    {
+                        current = Path.GetFullPath(target.FullName);
+                        continue;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Keep walking with the lexical candidate if link resolution is denied.
+            }
+
+            current = candidate;
+        }
+
+        return Path.GetFullPath(current);
     }
 
     public static bool IsWithinDirectory(string candidatePath, string rootDirectory)

@@ -464,4 +464,69 @@ public sealed class BlockerRegressionTests : IDisposable
         var cfJson = await File.ReadAllTextAsync(result.Graphs.Single(g => g.Key == "control-flow").JsonPath);
         Assert.Contains("\"Depth\": -1", cfJson);
     }
+
+    // --- Soul follow-up regressions: full-ancestor ResolveRealPath & output symlink escape ---
+
+    [Fact]
+    public void ResolveRealPath_ResolvesAncestorReparsePointWithNonExistentChild()
+    {
+        var realParent = CreateSubDir("soul-ancestor", "real-parent");
+        var linkParent = Path.Combine(_tempRoot, "soul-ancestor", "link-parent");
+        if (!TryCreateDirectoryJunctionOrSymlink(linkParent, realParent))
+        {
+            return;
+        }
+
+        var missingChild = Path.Combine(linkParent, "nested", "new-out");
+        var resolved = PathBoundary.ResolveRealPath(missingChild);
+        var expected = Path.GetFullPath(Path.Combine(realParent, "nested", "new-out"));
+        Assert.Equal(expected, resolved, ignoreCase: !OperatingSystem.IsLinux());
+    }
+
+    [Fact]
+    public void RequestNormalize_RejectsOutputDirEscapingAllowedRootViaAncestorJunction()
+    {
+        var allowed = CreateSubDir("soul-out-escape", "allowed");
+        var vault = CreateSubDir("soul-out-escape", "allowed", "vault");
+        var outside = CreateSubDir("soul-out-escape", "outside");
+        var linkInAllowed = Path.Combine(allowed, "escape-link");
+        if (!TryCreateDirectoryJunctionOrSymlink(linkInAllowed, outside))
+        {
+            return;
+        }
+
+        var sneakyOutput = Path.Combine(linkInAllowed, "new-sub", "out");
+        Assert.Throws<ArgumentException>(() =>
+            GraphGenerationRequest.Normalize(
+                vault,
+                sneakyOutput,
+                entryNote: null,
+                LayoutMode.Sugiyama,
+                RendererMode.Msagl,
+                includeUnreachable: false,
+                allowedRoot: allowed));
+    }
+
+    [Fact]
+    public void EnsureOutputFileSafe_RejectsFileSymlinkEscapingOutputDir()
+    {
+        var outDir = CreateSubDir("soul-file-link", "out");
+        var outsideDir = CreateSubDir("soul-file-link", "outside");
+        var outsideFile = Path.Combine(outsideDir, "victim.txt");
+        File.WriteAllText(outsideFile, "do not overwrite");
+
+        var linkFile = Path.Combine(outDir, "manifest.json");
+        try
+        {
+            File.CreateSymbolicLink(linkFile, outsideFile);
+        }
+        catch
+        {
+            // Windows without Developer Mode/admin cannot create file symlinks.
+            return;
+        }
+
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            GraphGenerator.EnsureOutputFileSafe(PathBoundary.ResolveRealPath(outDir), linkFile));
+    }
 }

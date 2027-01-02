@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Microsoft.Msagl.Drawing;
@@ -8,6 +9,51 @@ using ModelContextProtocol.Server;
 using Xunit;
 
 namespace Norn.Tests;
+
+internal sealed class FileSymlinkFactAttribute : FactAttribute
+{
+    private static readonly Lazy<string?> SkipReason = new(ProbeFileSymlinkSupport);
+
+    public FileSymlinkFactAttribute()
+    {
+        if (SkipReason.Value is not null)
+        {
+            Skip = SkipReason.Value;
+        }
+    }
+
+    private static string? ProbeFileSymlinkSupport()
+    {
+        var probeDir = Path.Combine(Path.GetTempPath(), $"norn-symlink-probe-{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(probeDir);
+            var target = Path.Combine(probeDir, "target.txt");
+            var link = Path.Combine(probeDir, "link.txt");
+            File.WriteAllText(target, "probe");
+            File.CreateSymbolicLink(link, target);
+            return null;
+        }
+        catch (Exception ex) when (OperatingSystem.IsWindows() && ex is IOException or UnauthorizedAccessException)
+        {
+            return $"OS file symlinks require Developer Mode or elevation on Windows: {ex.Message}";
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(probeDir))
+                {
+                    Directory.Delete(probeDir, recursive: true);
+                }
+            }
+            catch
+            {
+                // Best-effort cleanup of probe directory.
+            }
+        }
+    }
+}
 
 public sealed class BlockerRegressionTests : IDisposable
 {
@@ -49,42 +95,33 @@ public sealed class BlockerRegressionTests : IDisposable
         File.WriteAllText(fullPath, content);
     }
 
-    private static bool TryCreateDirectoryJunctionOrSymlink(string linkPath, string targetPath)
+    private static void CreateDirectoryJunctionOrSymlink(string linkPath, string targetPath)
     {
         if (OperatingSystem.IsWindows())
         {
-            try
+            using var process = Process.Start(new ProcessStartInfo
             {
-                using var process = Process.Start(new ProcessStartInfo
-                {
-                    FileName = "cmd.exe",
-                    Arguments = $"/c mklink /J \"{linkPath}\" \"{targetPath}\"",
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                });
-                process?.WaitForExit(5000);
-                if (process?.ExitCode == 0 && Directory.Exists(linkPath))
-                {
-                    return true;
-                }
-            }
-            catch
+                FileName = "cmd.exe",
+                Arguments = $"/c mklink /J \"{linkPath}\" \"{targetPath}\"",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            }) ?? throw new InvalidOperationException("Failed to start cmd.exe for mklink /J.");
+
+            var stdout = process.StandardOutput.ReadToEnd();
+            var stderr = process.StandardError.ReadToEnd();
+            process.WaitForExit(5000);
+            if (process.ExitCode != 0)
             {
-                // Fall back to symlink attempt.
+                throw new InvalidOperationException(
+                    $"mklink /J failed (exit {process.ExitCode}) for '{linkPath}' -> '{targetPath}'. stdout: {stdout} stderr: {stderr}");
             }
+
+            return;
         }
 
-        try
-        {
-            Directory.CreateSymbolicLink(linkPath, targetPath);
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
+        Directory.CreateSymbolicLink(linkPath, targetPath);
     }
 
     // --- Blocker 1: Symlink/junction escape, cycle recursion & ignored dirs ---
@@ -116,16 +153,10 @@ public sealed class BlockerRegressionTests : IDisposable
         WriteNote(outside, "Secret.md", "secret");
 
         var escapeLink = Path.Combine(vault, "escape");
-        var createdEscape = TryCreateDirectoryJunctionOrSymlink(escapeLink, outside);
+        CreateDirectoryJunctionOrSymlink(escapeLink, outside);
         var cycleLink = Path.Combine(vault, "sub", "cycle");
         Directory.CreateDirectory(Path.Combine(vault, "sub"));
-        var createdCycle = TryCreateDirectoryJunctionOrSymlink(cycleLink, vault);
-
-        if (!createdEscape && !createdCycle)
-        {
-            // Environment does not permit creating junctions or symlinks.
-            return;
-        }
+        CreateDirectoryJunctionOrSymlink(cycleLink, vault);
 
         var warnings = new List<string>();
         var files = VaultGraphModel.EnumerateMarkdownFiles(vault, warnings);
@@ -133,21 +164,14 @@ public sealed class BlockerRegressionTests : IDisposable
 
         Assert.Equal(["Inside.md"], relative);
         Assert.NotEmpty(warnings);
-        if (createdEscape)
-        {
-            Assert.Contains(warnings, w => w.Contains("escaping vault root", StringComparison.OrdinalIgnoreCase));
-        }
-
-        if (createdCycle)
-        {
-            Assert.Contains(warnings, w => w.Contains("cycle", StringComparison.OrdinalIgnoreCase));
-        }
+        Assert.Contains(warnings, w => w.Contains("escaping vault root", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(warnings, w => w.Contains("cycle", StringComparison.OrdinalIgnoreCase));
     }
 
     // --- Blocker 2: MCP destructive flag, UNC/device rejection & allowedRoot containment ---
 
     [Fact]
-    public void McpTool_IsMarkedDestructive()
+    public void McpTool_IsMarkedDestructiveAndNotIdempotent()
     {
         var method = typeof(NornMcpTools).GetMethod(nameof(NornMcpTools.GenerateObsidianGraphLayout));
         Assert.NotNull(method);
@@ -155,6 +179,7 @@ public sealed class BlockerRegressionTests : IDisposable
         var attr = method!.GetCustomAttribute<McpServerToolAttribute>();
         Assert.NotNull(attr);
         Assert.True(attr!.Destructive);
+        Assert.False(attr.Idempotent);
     }
 
     [Theory]
@@ -472,10 +497,7 @@ public sealed class BlockerRegressionTests : IDisposable
     {
         var realParent = CreateSubDir("soul-ancestor", "real-parent");
         var linkParent = Path.Combine(_tempRoot, "soul-ancestor", "link-parent");
-        if (!TryCreateDirectoryJunctionOrSymlink(linkParent, realParent))
-        {
-            return;
-        }
+        CreateDirectoryJunctionOrSymlink(linkParent, realParent);
 
         var missingChild = Path.Combine(linkParent, "nested", "new-out");
         var resolved = PathBoundary.ResolveRealPath(missingChild);
@@ -490,10 +512,7 @@ public sealed class BlockerRegressionTests : IDisposable
         var vault = CreateSubDir("soul-out-escape", "allowed", "vault");
         var outside = CreateSubDir("soul-out-escape", "outside");
         var linkInAllowed = Path.Combine(allowed, "escape-link");
-        if (!TryCreateDirectoryJunctionOrSymlink(linkInAllowed, outside))
-        {
-            return;
-        }
+        CreateDirectoryJunctionOrSymlink(linkInAllowed, outside);
 
         var sneakyOutput = Path.Combine(linkInAllowed, "new-sub", "out");
         Assert.Throws<ArgumentException>(() =>
@@ -507,26 +526,505 @@ public sealed class BlockerRegressionTests : IDisposable
                 allowedRoot: allowed));
     }
 
-    [Fact]
-    public void EnsureOutputFileSafe_RejectsFileSymlinkEscapingOutputDir()
+    [FileSymlinkFact]
+    public void EnsureOutputFileSafe_RejectsExternalAndInternalFileSymlinks()
     {
         var outDir = CreateSubDir("soul-file-link", "out");
         var outsideDir = CreateSubDir("soul-file-link", "outside");
         var outsideFile = Path.Combine(outsideDir, "victim.txt");
         File.WriteAllText(outsideFile, "do not overwrite");
+        var siblingFile = Path.Combine(outDir, "warnings.txt");
+        File.WriteAllText(siblingFile, "sibling");
 
-        var linkFile = Path.Combine(outDir, "manifest.json");
-        try
-        {
-            File.CreateSymbolicLink(linkFile, outsideFile);
-        }
-        catch
-        {
-            // Windows without Developer Mode/admin cannot create file symlinks.
-            return;
-        }
+        var escapingLink = Path.Combine(outDir, "manifest.json");
+        File.CreateSymbolicLink(escapingLink, outsideFile);
+
+        var internalLink = Path.Combine(outDir, "cross-links.json");
+        File.CreateSymbolicLink(internalLink, siblingFile);
+
+        var canonicalOut = PathBoundary.ResolveRealPath(outDir);
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            GraphGenerator.EnsureOutputFileSafe(canonicalOut, escapingLink));
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            GraphGenerator.EnsureOutputFileSafe(canonicalOut, internalLink));
+    }
+
+    // --- Round 2 Blocker 1: MCP --allowed-root fail-closed parsing & IsRequested ---
+
+    [Fact]
+    public void McpOptions_Parse_SupportsSpaceAndEqualsForms()
+    {
+        var allowed = CreateSubDir("r2-b1", "allowed");
+        var expected = PathBoundary.ResolveRealPath(allowed);
+
+        var spaceForm = McpOptions.Parse(["--mcp", "--allowed-root", allowed], _ => null);
+        Assert.False(spaceForm.ShowHelp);
+        Assert.Equal(expected, spaceForm.AllowedRoot, ignoreCase: !OperatingSystem.IsLinux());
+
+        var equalsForm = McpOptions.Parse(["--mcp", $"--allowed-root={allowed}"], _ => null);
+        Assert.False(equalsForm.ShowHelp);
+        Assert.Equal(expected, equalsForm.AllowedRoot, ignoreCase: !OperatingSystem.IsLinux());
+
+        var reversedForm = McpOptions.Parse([$"--allowed-root={allowed}", "--mcp"], _ => null);
+        Assert.False(reversedForm.ShowHelp);
+        Assert.Equal(expected, reversedForm.AllowedRoot, ignoreCase: !OperatingSystem.IsLinux());
+    }
+
+    [Fact]
+    public void McpOptions_Parse_RejectsEmptyFlagLikeTyposDuplicatesAndNonexistentRoots()
+    {
+        var allowed = CreateSubDir("r2-b1-neg", "allowed");
+        var missing = Path.Combine(_tempRoot, "r2-b1-neg", "does-not-exist");
+
+        Assert.Throws<ArgumentException>(() => McpOptions.Parse(["--mcp", "--allowed-root"], _ => null));
+        Assert.Throws<ArgumentException>(() => McpOptions.Parse(["--mcp", "--allowed-root", ""], _ => null));
+        Assert.Throws<ArgumentException>(() => McpOptions.Parse(["--mcp", "--allowed-root", "   "], _ => null));
+        Assert.Throws<ArgumentException>(() => McpOptions.Parse(["--mcp", "--allowed-root="], _ => null));
+        Assert.Throws<ArgumentException>(() => McpOptions.Parse(["--mcp", "--allowed-root=   "], _ => null));
+        Assert.Throws<ArgumentException>(() => McpOptions.Parse(["--mcp", "--allowed-root", "--mcp"], _ => null));
+        Assert.Throws<ArgumentException>(() => McpOptions.Parse(["--mcp", "--allowed-root=--mcp"], _ => null));
+        Assert.Throws<ArgumentException>(() => McpOptions.Parse(["--mcp", "--alowed-root", allowed], _ => null));
+        Assert.Throws<ArgumentException>(() => McpOptions.Parse(["--mcp", "--vault-root", allowed], _ => null));
+        Assert.Throws<ArgumentException>(() => McpOptions.Parse(["--mcp", "--allowed-root", allowed, "--allowed-root", allowed], _ => null));
+        Assert.Throws<ArgumentException>(() => McpOptions.Parse(["--mcp", "--allowed-root", missing], _ => null));
+    }
+
+    [Fact]
+    public void McpOptions_Parse_ValidatesNornAllowedRootEagerly()
+    {
+        var allowed = CreateSubDir("r2-b1-env", "allowed");
+        var expected = PathBoundary.ResolveRealPath(allowed);
+        var missing = Path.Combine(_tempRoot, "r2-b1-env", "missing");
+
+        var fromEnv = McpOptions.Parse(["--mcp"], key => key == "NORN_ALLOWED_ROOT" ? allowed : null);
+        Assert.Equal(expected, fromEnv.AllowedRoot, ignoreCase: !OperatingSystem.IsLinux());
+
+        Assert.Throws<ArgumentException>(() =>
+            McpOptions.Parse(["--mcp"], key => key == "NORN_ALLOWED_ROOT" ? "   " : null));
+        Assert.Throws<ArgumentException>(() =>
+            McpOptions.Parse(["--mcp"], key => key == "NORN_ALLOWED_ROOT" ? @"\\server\share\vault" : null));
+        Assert.Throws<ArgumentException>(() =>
+            McpOptions.Parse(["--mcp"], key => key == "NORN_ALLOWED_ROOT" ? missing : null));
+
+        // CLI --allowed-root overrides NORN_ALLOWED_ROOT.
+        var cliOverride = McpOptions.Parse(["--mcp", $"--allowed-root={allowed}"], key => key == "NORN_ALLOWED_ROOT" ? missing : null);
+        Assert.Equal(expected, cliOverride.AllowedRoot, ignoreCase: !OperatingSystem.IsLinux());
+    }
+
+    [Fact]
+    public async Task McpServerMode_IsRequestedAndRunAsync_HandleHelpEntryNoteAndTyposCleanly()
+    {
+        var allowed = CreateSubDir("r2-b1-req", "allowed");
+
+        Assert.False(McpServerMode.IsRequested(["--entry-note", "--mcp", "--vault-root", allowed]));
+        Assert.False(McpServerMode.IsRequested(["--help", "--mcp"]));
+        Assert.False(McpServerMode.IsRequested(["-h", "--mcp"]));
+        Assert.False(McpServerMode.IsRequested(["--mcp", "--help"]));
+        Assert.True(McpServerMode.IsRequested(["--mcp"]));
+        Assert.True(McpServerMode.IsRequested(["--allowed-root", allowed, "--mcp"]));
+
+        Assert.True(CliOptions.Parse(["--mcp", "--help"]).ShowHelp);
+        Assert.True(CliOptions.Parse(["--help", "--mcp"]).ShowHelp);
+        Assert.True(McpOptions.Parse(["--mcp", "--help"], _ => null).ShowHelp);
+
+        Assert.Equal(0, await McpServerMode.RunAsync(["--mcp", "--help"]));
+        Assert.Equal(1, await McpServerMode.RunAsync(["--mcp", "--alowed-root", allowed]));
+        Assert.Equal(1, await McpServerMode.RunAsync(["--mcp", "--allowed-root="]));
+    }
+
+    // --- Round 2 Blocker 2: Two-hop symlink escape, fail-closed errors, SMB pre-check, skipped dir & dedup ---
+
+    [Fact]
+    public void ResolveRealPath_FollowsTwoHopJunctionEscapeAndBlocksAllowedRootBypass()
+    {
+        var allowed = CreateSubDir("r2-b2-twohop", "allowed");
+        var outside = CreateSubDir("r2-b2-twohop", "outside");
+        var outsideSub = CreateSubDir("r2-b2-twohop", "outside", "sub");
+        WriteNote(outsideSub, "Secret.md", "secret");
+
+        var link2 = Path.Combine(allowed, "link2");
+        CreateDirectoryJunctionOrSymlink(link2, outside);
+        var link1 = Path.Combine(allowed, "link1");
+        CreateDirectoryJunctionOrSymlink(link1, Path.Combine(link2, "sub"));
+
+        var resolved = PathBoundary.ResolveRealPath(Path.Combine(link1, "Secret.md"));
+        var expected = Path.GetFullPath(Path.Combine(outsideSub, "Secret.md"));
+        Assert.Equal(expected, resolved, ignoreCase: !OperatingSystem.IsLinux());
+
+        Assert.Throws<ArgumentException>(() =>
+            GraphGenerationRequest.Normalize(
+                link1,
+                Path.Combine(allowed, "out"),
+                entryNote: null,
+                LayoutMode.Sugiyama,
+                RendererMode.Msagl,
+                includeUnreachable: false,
+                allowedRoot: allowed));
+    }
+
+    [Fact]
+    public void ResolveRealPath_FailsClosedOnDanglingJunction()
+    {
+        var ephemeralTarget = CreateSubDir("r2-b2-dangling", "target");
+        var danglingLink = Path.Combine(_tempRoot, "r2-b2-dangling", "link");
+        CreateDirectoryJunctionOrSymlink(danglingLink, ephemeralTarget);
+        Directory.Delete(ephemeralTarget);
+
+        Assert.Throws<IOException>(() => PathBoundary.ResolveRealPath(danglingLink));
+    }
+
+    [Fact]
+    public void ResolveRealPathCore_RejectsUncTargetBeforeAnyProbe_AndFailsClosedOnCycleAndErrors()
+    {
+        var root = Path.GetPathRoot(_tempRoot)!;
+        var baseDir = Path.Combine(root, "norn-sim");
+        var evilLink = Path.Combine(baseDir, "smb-link");
+        var probed = new List<string>();
 
         Assert.Throws<UnauthorizedAccessException>(() =>
-            GraphGenerator.EnsureOutputFileSafe(PathBoundary.ResolveRealPath(outDir), linkFile));
+            PathBoundary.ResolveRealPathCore(
+                Path.Combine(evilLink, "note.md"),
+                path =>
+                {
+                    probed.Add(path);
+                    if (PathBoundary.PathComparer.Equals(path, evilLink))
+                    {
+                        return new PathBoundary.LinkProbeResult(Exists: true, LinkTarget: @"\\evil.example\share\leak");
+                    }
+
+                    return new PathBoundary.LinkProbeResult(Exists: true, LinkTarget: null);
+                }));
+
+        Assert.DoesNotContain(probed, p => p.StartsWith(@"\\evil", StringComparison.OrdinalIgnoreCase));
+
+        // Cyclic symlink hits hop limit and throws IOException.
+        var linkA = Path.Combine(baseDir, "a");
+        var linkB = Path.Combine(baseDir, "b");
+        Assert.Throws<IOException>(() =>
+            PathBoundary.ResolveRealPathCore(
+                linkA,
+                path =>
+                {
+                    if (PathBoundary.PathComparer.Equals(path, linkA))
+                    {
+                        return new PathBoundary.LinkProbeResult(Exists: true, LinkTarget: linkB);
+                    }
+
+                    if (PathBoundary.PathComparer.Equals(path, linkB))
+                    {
+                        return new PathBoundary.LinkProbeResult(Exists: true, LinkTarget: linkA);
+                    }
+
+                    return new PathBoundary.LinkProbeResult(Exists: true, LinkTarget: null);
+                }));
+
+        // Access errors during probe fail closed instead of falling back to lexical path.
+        var denied = Path.Combine(baseDir, "denied");
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            PathBoundary.ResolveRealPathCore(
+                denied,
+                path => PathBoundary.PathComparer.Equals(path, denied)
+                    ? throw new UnauthorizedAccessException("access denied")
+                    : new PathBoundary.LinkProbeResult(Exists: true, LinkTarget: null)));
+    }
+
+    [Fact]
+    public void EnumerateMarkdownFiles_BlocksTwoHopEscapeSkippedDirJunctionAndInternalDuplicates()
+    {
+        var vault = CreateSubDir("r2-b2-enum", "vault");
+        var outside = CreateSubDir("r2-b2-enum", "outside");
+        var outsideSub = CreateSubDir("r2-b2-enum", "outside", "sub");
+        WriteNote(vault, "Root.md", "root");
+        WriteNote(vault, "sub/Real.md", "real");
+        WriteNote(vault, ".git/hidden.md", "hidden");
+        WriteNote(outsideSub, "Leak.md", "leak");
+
+        // Junction pointing into ignored .git directory.
+        CreateDirectoryJunctionOrSymlink(Path.Combine(vault, "x"), Path.Combine(vault, ".git"));
+        // Internal junction pointing to sub (must not duplicate sub/Real.md).
+        CreateDirectoryJunctionOrSymlink(Path.Combine(vault, "alias"), Path.Combine(vault, "sub"));
+        // Two-hop escape out of vault.
+        var link2 = Path.Combine(vault, "link2");
+        CreateDirectoryJunctionOrSymlink(link2, outside);
+        CreateDirectoryJunctionOrSymlink(Path.Combine(vault, "link1"), Path.Combine(link2, "sub"));
+
+        var warnings = new List<string>();
+        var files = VaultGraphModel.EnumerateMarkdownFiles(vault, warnings);
+        var relative = files.Select(f => Path.GetRelativePath(vault, f).Replace('\\', '/')).ToArray();
+
+        Assert.Equal(["Root.md", "sub/Real.md"], relative);
+        Assert.Contains(warnings, w => w.Contains("ignored directory", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(warnings, w => w.Contains("escaping vault root", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [FileSymlinkFact]
+    public void EnumerateMarkdownFiles_RejectsFileSymlinkToNonMarkdownTarget()
+    {
+        var vault = CreateSubDir("r2-b2-nonmd", "vault");
+        WriteNote(vault, "Good.md", "good");
+        var secretTxt = Path.Combine(vault, "secrets.txt");
+        File.WriteAllText(secretTxt, "top secret");
+
+        File.CreateSymbolicLink(Path.Combine(vault, "leak.md"), secretTxt);
+
+        var warnings = new List<string>();
+        var files = VaultGraphModel.EnumerateMarkdownFiles(vault, warnings);
+        var relative = files.Select(f => Path.GetRelativePath(vault, f).Replace('\\', '/')).ToArray();
+
+        Assert.Equal(["Good.md"], relative);
+        Assert.Contains(warnings, w => w.Contains("non-markdown target", StringComparison.OrdinalIgnoreCase));
+    }
+
+    // --- Round 2 Blocker 3: Output safety TOCTOU, parent-swap, internal reparse & atomic write ---
+
+    [Fact]
+    public void EnsureOutputFileSafe_RejectsParentMismatchAndInternalOrExternalReparsePoints()
+    {
+        var outDir = CreateSubDir("r2-b3-safe", "out");
+        var otherDir = CreateSubDir("r2-b3-safe", "other");
+        var innerSub = CreateSubDir("r2-b3-safe", "out", "inner");
+        var canonicalOut = PathBoundary.ResolveRealPath(outDir);
+
+        // Parent mismatch.
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            GraphGenerator.EnsureOutputFileSafe(canonicalOut, Path.Combine(otherDir, "manifest.json")));
+
+        // External reparse point at output path.
+        var externalReparse = Path.Combine(outDir, "manifest.json");
+        CreateDirectoryJunctionOrSymlink(externalReparse, otherDir);
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            GraphGenerator.EnsureOutputFileSafe(canonicalOut, externalReparse));
+
+        // Internal reparse point at output path (points inside canonicalOutputDir!).
+        var internalReparse = Path.Combine(outDir, "cross-links.json");
+        CreateDirectoryJunctionOrSymlink(internalReparse, innerSub);
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            GraphGenerator.EnsureOutputFileSafe(canonicalOut, internalReparse));
+    }
+
+    [Fact]
+    public async Task GenerateAsync_PreflightsAllOutputsAndLeavesNoPartialWritesWhenManifestIsReparsePoint()
+    {
+        var vault = CreateSubDir("r2-b3-preflight", "vault");
+        var outDir = CreateSubDir("r2-b3-preflight", "out");
+        var target = CreateSubDir("r2-b3-preflight", "target");
+        WriteNote(vault, "A.md", "[[B]]");
+        WriteNote(vault, "B.md", "done");
+
+        // Pre-place a reparse point at manifest.json (the last file normally written).
+        CreateDirectoryJunctionOrSymlink(Path.Combine(outDir, "manifest.json"), target);
+
+        var request = GraphGenerationRequest.Normalize(
+            vault,
+            outDir,
+            entryNote: null,
+            LayoutMode.Sugiyama,
+            RendererMode.Rich,
+            includeUnreachable: true);
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            GraphGenerator.GenerateAsync(request, CancellationToken.None));
+
+        // Preflight must abort BEFORE writing any partition SVG/JSON/cross-links/warnings/temp files.
+        Assert.False(File.Exists(Path.Combine(outDir, "source-tree.svg")));
+        Assert.False(File.Exists(Path.Combine(outDir, "source-tree.msagl.svg")));
+        Assert.False(File.Exists(Path.Combine(outDir, "source-tree.rich.svg")));
+        Assert.False(File.Exists(Path.Combine(outDir, "source-tree.json")));
+        Assert.False(File.Exists(Path.Combine(outDir, "cross-links.json")));
+        Assert.False(File.Exists(Path.Combine(outDir, "warnings.txt")));
+        Assert.Empty(Directory.GetFiles(outDir, ".norn-tmp-*"));
+    }
+
+    [Fact]
+    public async Task WriteTextFileAtomicallyAsync_ReplacesContentCleanlyWithoutTempLeftovers()
+    {
+        var outDir = CreateSubDir("r2-b3-atomic", "out");
+        var canonicalOut = PathBoundary.ResolveRealPath(outDir);
+        var target = Path.Combine(canonicalOut, "manifest.json");
+        var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+        await GraphGenerator.WriteTextFileAtomicallyAsync(canonicalOut, target, "{\"v\":1}", utf8NoBom, CancellationToken.None);
+        await GraphGenerator.WriteTextFileAtomicallyAsync(canonicalOut, target, "{\"v\":2}", utf8NoBom, CancellationToken.None);
+
+        Assert.Equal("{\"v\":2}", await File.ReadAllTextAsync(target));
+        Assert.Empty(Directory.GetFiles(canonicalOut, ".norn-tmp-*"));
+    }
+
+    // --- Round 2 Blocker 4: Linux case-sensitivity preservation & deterministic Ordinal tie-breakers ---
+
+    [Fact]
+    public void VaultGraphModel_OrdinalComparerPreservesDistinctCaseOnlyNotesEndToEnd()
+    {
+        var vault = CreateSubDir("r2-b4-case", "vault");
+        var outDir = Path.Combine(_tempRoot, "r2-b4-case", "out");
+        var notes = new[]
+        {
+            new NoteRecord(
+                VaultRoot: vault,
+                Id: "Docs/api",
+                BaseName: "api",
+                RelativePath: "Docs/api.md",
+                RelativeStem: "Docs/api",
+                FullPath: Path.Combine(vault, "Docs", "api.md"),
+                DirectoryPath: Path.Combine(vault, "Docs"),
+                Content: "Links to [[Docs/Api]]"),
+            new NoteRecord(
+                VaultRoot: vault,
+                Id: "Docs/Api",
+                BaseName: "Api",
+                RelativePath: "Docs/Api.md",
+                RelativeStem: "Docs/Api",
+                FullPath: Path.Combine(vault, "Docs", "Api.md"),
+                DirectoryPath: Path.Combine(vault, "Docs"),
+                Content: "Links to [[Docs/api]]"),
+            new NoteRecord(
+                VaultRoot: vault,
+                Id: "Control Flow Map",
+                BaseName: "Control Flow Map",
+                RelativePath: "Control Flow Map.md",
+                RelativeStem: "Control Flow Map",
+                FullPath: Path.Combine(vault, "Control Flow Map.md"),
+                DirectoryPath: vault,
+                Content: "---\ngraph-family: control-flow\n---\n[[Docs/api]] and [[Docs/Api]]"),
+        };
+
+        var warnings = new List<string>();
+        var model = VaultGraphModel.BuildFromNotes(
+            vault,
+            notes,
+            warnings,
+            entryNote: null,
+            includeUnreachable: true,
+            pathComparer: StringComparer.Ordinal);
+
+        Assert.Equal(3, model.NotesById.Count);
+        Assert.True(model.NotesById.ContainsKey("Docs/Api"));
+        Assert.True(model.NotesById.ContainsKey("Docs/api"));
+
+        var sourcePartition = model.Partitions.Single(p => p.Key == "source-tree");
+        Assert.Equal(2, sourcePartition.IncludedNoteIds.Count);
+
+        var request = new GraphGenerationRequest(vault, outDir, null, LayoutMode.Sugiyama, RendererMode.Rich, true);
+        var built = GraphLayoutBuilder.Build(sourcePartition, model, request);
+        var report = LayoutReport.From(sourcePartition, model, built, request);
+
+        // Deterministic Ordinal tie-breaker: "Docs/Api" ('A' = 65) precedes "Docs/api" ('a' = 97).
+        Assert.Equal(["Docs/Api", "Docs/api"], report.Nodes.Select(n => n.Id).ToArray());
+
+        var crossLinks = CrossFamilyLinkReport.From(model);
+        Assert.Equal(["Docs/Api", "Docs/api"], crossLinks.Links.Select(l => l.TargetId).ToArray());
+
+        var richSvg = RichSvgRenderer.Render(report, built.Graph, built.NoteIdByMsaglId);
+        var doc = XDocument.Parse(richSvg);
+        var nodeElements = doc.Descendants().Where(e => e.Attribute("data-node-id") is not null).ToArray();
+        Assert.Equal(2, nodeElements.Length);
+        Assert.Equal(2, nodeElements.Select(e => e.Attribute("id")?.Value).Distinct(StringComparer.Ordinal).Count());
+    }
+
+    // --- Round 2 Blocker 6: Sanitize node.Id and GraphTitle for MSAGL XML 1.0 + numeric char refs ---
+
+    [Fact]
+    public void GraphLayoutBuilder_SanitizesControlCharsInNodeIdsAndGraphTitleAndDisambiguatesCollisions()
+    {
+        var vault = CreateSubDir("r2-b6-xml", "vault");
+        var outDir = Path.Combine(_tempRoot, "r2-b6-xml", "out");
+        var notes = new[]
+        {
+            new NoteRecord(vault, "Clean", "Clean", "Clean.md", "Clean", Path.Combine(vault, "Clean.md"), vault, "root"),
+            new NoteRecord(vault, "Clean\u0001", "Clean\u0001", "Clean\u0001.md", "Clean\u0001", Path.Combine(vault, "Clean1.md"), vault, "[[Clean]]"),
+            new NoteRecord(vault, "Clean\u0007", "Clean\u0007", "Clean\u0007.md", "Clean\u0007", Path.Combine(vault, "Clean7.md"), vault, "[[Clean]]"),
+        };
+
+        var warnings = new List<string>();
+        var model = VaultGraphModel.BuildFromNotes(
+            vault,
+            notes,
+            warnings,
+            entryNote: null,
+            includeUnreachable: true,
+            pathComparer: StringComparer.Ordinal);
+
+        var request = new GraphGenerationRequest(
+            vault,
+            outDir,
+            EntryNote: "Title\u0001With\u0007Controls\u000B\u000C\u001F",
+            LayoutMode.Sugiyama,
+            RendererMode.Rich,
+            IncludeUnreachable: true);
+
+        Assert.Equal("Obsidian Graph - TitleWithControls", request.GraphTitle);
+
+        var partition = Assert.Single(model.Partitions);
+        var built = GraphLayoutBuilder.Build(partition, model, request);
+
+        Assert.Equal("Clean", built.MsaglIdByNoteId["Clean"]);
+        Assert.Equal(3, built.MsaglIdByNoteId.Values.Distinct(StringComparer.Ordinal).Count());
+        Assert.All(built.MsaglIdByNoteId.Values, id => Assert.Equal(TextSafety.StripIllegalXmlChars(id), id));
+
+        using var svgStream = new MemoryStream();
+        var writer = new SvgGraphWriter(svgStream, built.Graph) { Precision = 2 };
+        writer.Write();
+        var msaglSvg = TextSafety.SanitizeXmlOutput(Encoding.UTF8.GetString(svgStream.ToArray()).TrimStart('\uFEFF'));
+        var msaglDoc = XDocument.Parse(msaglSvg);
+        Assert.Equal("svg", msaglDoc.Root?.Name.LocalName);
+
+        var report = LayoutReport.From(partition, model, built, request);
+        var richSvg = TextSafety.SanitizeXmlOutput(RichSvgRenderer.Render(report, built.Graph, built.NoteIdByMsaglId));
+        var richDoc = XDocument.Parse(richSvg);
+        Assert.Equal("svg", richDoc.Root?.Name.LocalName);
+    }
+
+    [Fact]
+    public void TextSafety_StripIllegalXmlCharRefs_StripsIllegalAndPreservesLegalRefs()
+    {
+        var input = "ok&#x9;&#10;&#xD;&#x20;&#x1F680;bad&#x0;&#0;&#x7;&#7;&#xB;&#11;&#xC;&#x1F;&#xD800;&#xFFFE;end";
+        var cleaned = TextSafety.StripIllegalXmlCharRefs(input);
+        Assert.Equal("ok&#x9;&#10;&#xD;&#x20;&#x1F680;badend", cleaned);
+    }
+
+    // --- Round 2 High Friction: Drive-relative, ADS, reserved Windows device names & MCP exception mapping ---
+
+    [Theory]
+    [InlineData("C:sub")]
+    [InlineData("C:")]
+    [InlineData("out:stream")]
+    [InlineData(@"C:\vault\out:stream")]
+    [InlineData("CON")]
+    [InlineData("NUL")]
+    [InlineData("PRN")]
+    [InlineData("AUX")]
+    [InlineData("COM1")]
+    [InlineData("COM9")]
+    [InlineData("LPT1")]
+    [InlineData("LPT9")]
+    [InlineData(@"C:\tmp\con.txt")]
+    [InlineData(@"C:\tmp\nul\sub")]
+    public async Task UnsafeWindowsPaths_RejectedInNormalizeAllowedRootAndMcpTool(string unsafePath)
+    {
+        var validVault = CreateSubDir("r2-hf-paths", "vault");
+        WriteNote(validVault, "A.md", "a");
+
+        Assert.Throws<ArgumentException>(() => PathBoundary.NormalizeAllowedRoot(unsafePath));
+
+        Assert.Throws<ArgumentException>(() =>
+            GraphGenerationRequest.Normalize(
+                unsafePath,
+                outputDirectory: null,
+                entryNote: null,
+                LayoutMode.Sugiyama,
+                RendererMode.Msagl,
+                includeUnreachable: false));
+
+        Assert.Throws<ArgumentException>(() =>
+            GraphGenerationRequest.Normalize(
+                validVault,
+                outputDirectory: unsafePath,
+                entryNote: null,
+                LayoutMode.Sugiyama,
+                RendererMode.Msagl,
+                includeUnreachable: false));
+
+        await Assert.ThrowsAsync<McpException>(() =>
+            NornMcpTools.GenerateObsidianGraphLayout(unsafePath));
     }
 }

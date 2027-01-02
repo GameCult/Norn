@@ -140,7 +140,7 @@ To restrict MCP calls so both `vaultRoot` and `outputDir` must resolve inside a 
 - Pass `--allowed-root <path>` or `--allowed-root=<path>` when launching `--mcp`, or
 - Set the `NORN_ALLOWED_ROOT` environment variable (validated eagerly at MCP startup; overridden by `--allowed-root`).
 
-MCP startup fails closed on empty/whitespace roots, flag-like values, nonexistent roots, UNC/device/drive-relative/ADS/reserved-device paths, or unrecognized CLI flags.
+MCP startup fails closed on empty/whitespace roots, flag-like values, nonexistent roots, UNC/device/drive-relative/ADS/reserved-device paths, or unrecognized CLI flags. Note: if **neither** `--allowed-root` nor `NORN_ALLOWED_ROOT` is provided, MCP mode runs unconfined for local developer workflows; always pass `--allowed-root` when exposing `norn --mcp` to untrusted callers.
 
 ### Pack As A .NET Tool
 

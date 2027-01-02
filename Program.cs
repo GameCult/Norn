@@ -209,11 +209,11 @@ static class ProgramEntry
         {
             options = CliOptions.Parse(args);
         }
-        catch (ArgumentException ex)
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException or System.Security.SecurityException)
         {
             Console.Error.WriteLine(ex.Message);
             Console.Error.WriteLine();
-            PrintUsage();
+            PrintUsage(Console.Error);
             return 1;
         }
 
@@ -250,9 +250,10 @@ static class ProgramEntry
         }
     }
 
-    internal static void PrintUsage()
+    internal static void PrintUsage(TextWriter? writer = null)
     {
-        Console.WriteLine("""
+        var output = writer ?? Console.Out;
+        output.WriteLine("""
 Usage:
   norn --vault-root <path> [--output-dir <path>] [--entry-note <name>] [--layout sugiyama|mds] [--renderer msagl|rich] [--include-unreachable]
   norn --mcp [--allowed-root <path> | --allowed-root=<path>]
@@ -735,8 +736,13 @@ sealed class GraphGenerationResult
 
 static class LayoutModeExtensions
 {
-    public static LayoutMode Parse(string raw)
+    public static LayoutMode Parse(string? raw)
     {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            throw new ArgumentException("Layout mode must not be null or empty. Use 'sugiyama' or 'mds'.");
+        }
+
         return raw.Trim().ToLowerInvariant() switch
         {
             "sugiyama" => LayoutMode.Sugiyama,
@@ -756,8 +762,13 @@ static class LayoutModeExtensions
 
 static class RendererModeExtensions
 {
-    public static RendererMode Parse(string raw)
+    public static RendererMode Parse(string? raw)
     {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            throw new ArgumentException("Renderer mode must not be null or empty. Use 'msagl' or 'rich'.");
+        }
+
         return raw.Trim().ToLowerInvariant() switch
         {
             "msagl" => RendererMode.Msagl,
@@ -884,7 +895,7 @@ sealed class VaultGraphModel
         StringComparer? pathComparer = null)
     {
         var comparer = pathComparer ?? PathBoundary.PathComparer;
-        var canonicalVaultRoot = Path.GetFullPath(vaultRoot);
+        var canonicalVaultRoot = PathBoundary.ResolveRealPath(vaultRoot);
         var warnings = new List<string>();
         var noteFiles = EnumerateMarkdownFiles(canonicalVaultRoot, warnings, comparer);
 
@@ -1842,7 +1853,9 @@ static class GraphLayoutBuilder
             metricsByMsaglId[msaglId] = metrics;
 
             var node = graph.AddNode(msaglId);
-            node.LabelText = label;
+            // Microsoft.Msagl.Drawing SvgGraphWriter writes LabelText verbatim inside <tspan>
+            // without XML-escaping &, <, >, ", or '; escape it here while keeping metrics based on raw text.
+            node.LabelText = System.Net.WebUtility.HtmlEncode(label);
             node.Attr.Shape = Shape.Box;
             ApplyNodeStyle(node, depth, isRoot, families, role, metrics);
             node.NodeBoundaryDelegate = _ => CurveFactory.CreateRectangle(metrics.Width, metrics.Height, new Point());

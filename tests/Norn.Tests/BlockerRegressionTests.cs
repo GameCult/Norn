@@ -1092,4 +1092,55 @@ public sealed class BlockerRegressionTests : IDisposable
             GraphGenerator.GenerateAsync(request, CancellationToken.None));
         Assert.False(Directory.Exists(escapingOutput));
     }
+
+    [Fact]
+    public async Task MsaglSvgOutput_ProducesWellFormedXmlForAmpersandsAndXmlMetaChars()
+    {
+        var vault = CreateSubDir("r3-msagl-xml", "vault");
+        var outDir = CreateSubDir("r3-msagl-xml", "out");
+        WriteNote(vault, "Source Tree Map.md", "[[R&D]]");
+        WriteNote(vault, "R&D.md", "Research & Development");
+
+        var request = GraphGenerationRequest.Normalize(
+            vault,
+            outDir,
+            entryNote: null,
+            LayoutMode.Sugiyama,
+            RendererMode.Msagl,
+            includeUnreachable: true);
+
+        var result = await GraphGenerator.GenerateAsync(request, CancellationToken.None);
+        var msaglSvgPath = Path.Combine(outDir, "source-tree.msagl.svg");
+        var svgContent = await File.ReadAllTextAsync(msaglSvgPath);
+        var doc = System.Xml.Linq.XDocument.Parse(svgContent);
+        Assert.NotNull(doc.Root);
+        Assert.Contains("R&amp;D", svgContent, StringComparison.Ordinal);
+
+        // Also test raw XML/SVG metacharacters directly through GraphLayoutBuilder + SvgGraphWriter
+        // (covers Linux-legal filenames containing <, >, ", ' even when tested on Windows).
+        var weird = "lt<gt>amp&quot\"apos'";
+        var notes = new[]
+        {
+            new NoteRecord(vault, "root", "root", "root.md", "root", Path.Combine(vault, "root.md"), vault, "root"),
+            new NoteRecord(vault, weird, weird, weird + ".md", weird, Path.Combine(vault, "x.md"), vault, "body"),
+        };
+        var model = VaultGraphModel.BuildFromNotes(vault, notes, [], "root", includeUnreachable: true, pathComparer: StringComparer.Ordinal);
+        var partition = model.Partitions[0];
+        var built = GraphLayoutBuilder.Build(partition, model, request);
+        using var ms = new MemoryStream();
+        var writer = new Microsoft.Msagl.Drawing.SvgGraphWriter(ms, built.Graph) { Precision = 2 };
+        writer.Write();
+        ms.Position = 0;
+        using var reader = new StreamReader(ms, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        var rawSvg = TextSafety.SanitizeXmlOutput(await reader.ReadToEndAsync());
+        var doc2 = System.Xml.Linq.XDocument.Parse(rawSvg);
+        Assert.NotNull(doc2.Root);
+    }
+
+    [Fact]
+    public void LayoutAndRendererModeParse_RejectNullWithoutNullReferenceException()
+    {
+        Assert.Throws<ArgumentException>(() => LayoutModeExtensions.Parse(null));
+        Assert.Throws<ArgumentException>(() => RendererModeExtensions.Parse(null));
+    }
 }

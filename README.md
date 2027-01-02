@@ -103,7 +103,13 @@ The MCP server exposes one tool:
 
 ### Run From Source
 
-Use this in an MCP client config when you want to launch the server straight from the repo:
+Pre-build the project first so MSBuild output never writes to stdout and corrupts the MCP stdio stream:
+
+```powershell
+dotnet build "<path-to-Norn>/Norn.csproj" -c Release
+```
+
+Then configure your MCP client with `--no-build` (and `--allowed-root` to confine vault reads and output writes):
 
 ```json
 {
@@ -112,15 +118,29 @@ Use this in an MCP client config when you want to launch the server straight fro
       "command": "dotnet",
       "args": [
         "run",
+        "--no-build",
+        "-c",
+        "Release",
         "--project",
         "<path-to-Norn>/Norn.csproj",
         "--",
-        "--mcp"
+        "--mcp",
+        "--allowed-root",
+        "<path-to-allowed-root>"
       ]
     }
   }
 }
 ```
+
+### Confinement (`--allowed-root` and `NORN_ALLOWED_ROOT`)
+
+To restrict MCP calls so both `vaultRoot` and `outputDir` must resolve inside a single allowed directory tree (including after symlink/junction resolution):
+
+- Pass `--allowed-root <path>` or `--allowed-root=<path>` when launching `--mcp`, or
+- Set the `NORN_ALLOWED_ROOT` environment variable (validated eagerly at MCP startup; overridden by `--allowed-root`).
+
+MCP startup fails closed on empty/whitespace roots, flag-like values, nonexistent roots, UNC/device/drive-relative/ADS/reserved-device paths, or unrecognized CLI flags.
 
 ### Pack As A .NET Tool
 
@@ -143,7 +163,7 @@ Then point your MCP client at the installed command:
   "mcpServers": {
     "norn": {
       "command": "norn",
-      "args": ["--mcp"]
+      "args": ["--mcp", "--allowed-root", "<path-to-allowed-root>"]
     }
   }
 }
